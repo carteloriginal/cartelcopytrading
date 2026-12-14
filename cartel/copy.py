@@ -1155,10 +1155,22 @@ class Copier:
         normalize_excluded(store.state)
         if not c.get('traders') or len(c['traders'])>10:
             raise ValueError('This live robot supports between one and ten server-assigned traders per instance')
-        self.assigned_traders=[dict(item) for item in c.get('assigned_traders',[])] or [
+        raw_assigned=[dict(item) for item in c.get('assigned_traders',[])] or [
             dict(name=item['name'],wallet=item['wallet'],multiplier=item.get('multiplier'))
             for item in c['traders']]
-        self.traders = [(trader['name'], api.resolve(trader)) for trader in c['traders']]
+        # Keep the server's raw assignment signature for change detection, but
+        # use the activity-verified wallet everywhere the bot subscribes,
+        # attributes positions, or checks source ownership.
+        self._assigned_source_signature=self._source_signature(raw_assigned)
+        resolved_assigned=[]
+        for item in raw_assigned:
+            selected=api.resolve(item)
+            resolved_assigned.append(dict(item,wallet=selected))
+        self.assigned_traders=resolved_assigned
+        self.traders=[(item['name'],item['wallet']) for item in resolved_assigned]
+        self.c['assigned_traders']=resolved_assigned
+        self.c['assigned_trader']=resolved_assigned[0]
+        self.c['traders']=[dict(item) for item in resolved_assigned]
         if c.get('assigned_trader'):
             # Keep managing saved positions, but never open new events for
             # their former owners.
@@ -1189,7 +1201,6 @@ class Copier:
                     store.commit('UNBLOCK_SOURCE',dict(wallet=wallet,name=name))
         self.prune_excluded_positions()
         c['_source_wallets']=dict(self.traders)
-        self._assigned_source_signature=self._source_signature(self.assigned_traders)
         from .fresh_entries import FreshEntries
         # Once a BUY is observed, do not expire it solely because an endpoint,
         # balance refresh, or basket preflight was delayed. Entry audit still
@@ -1203,7 +1214,8 @@ class Copier:
 
     @staticmethod
     def _source_signature(items):
-        return tuple((str(item.get('wallet','')).lower(),str(item.get('name','')),
+        return tuple((str(item.get('wallet','')).lower(),str(item.get('walletAddress') or item.get('wallet_address') or '').lower(),
+                      str(item.get('proxyAddress') or item.get('proxyWallet') or '').lower(),str(item.get('name','')),
                       float(item.get('multiplier',1) or 1),
                       tuple(sorted((str(key),bool(value)) for key,value in
                                    (item.get('marketFilters') or {}).items())))
@@ -1216,10 +1228,11 @@ class Copier:
         remote=guard.config
         from .license import apply_instance_config
         normalized=apply_instance_config({},remote)
-        assigned=[dict(item) for item in normalized['assigned_traders']]
-        signature=self._source_signature(assigned)
+        raw_assigned=[dict(item) for item in normalized['assigned_traders']]
+        signature=self._source_signature(raw_assigned)
         if signature==self._assigned_source_signature:return False
 
+        assigned=[dict(item,wallet=self.api.resolve(item)) for item in raw_assigned]
         active=[(item['name'],str(item['wallet']).lower()) for item in assigned]
         active_wallets={wallet for _,wallet in active}
         management=[]

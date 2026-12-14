@@ -1,10 +1,12 @@
 """Read-only public Polymarket data. No signing keys or order submission."""
 from __future__ import annotations
 import json
+import logging
 import math
 import re
 import time
 from datetime import datetime, timezone
+from urllib.parse import quote
 import requests
 from .http import http_session
 from requests.adapters import HTTPAdapter
@@ -13,6 +15,12 @@ from .requests import RequestControl
 GAMMA = 'https://gamma-api.polymarket.com'
 DATA = 'https://data-api.polymarket.com'
 CLOB = 'https://clob.polymarket.com'
+_WALLET = re.compile(r'0x[0-9a-f]{40}', re.I)
+_PROFILE_ADDRESSES = re.compile(
+    r'"username":"([^"\\]+)","primaryAddress":"(0x[0-9a-f]{40})"'
+    r'(?:,"proxyAddress":"(0x[0-9a-f]{40})")?'
+    r'(?:,"walletAddress":"(0x[0-9a-f]{40})")?', re.I)
+log=logging.getLogger(__name__)
 
 
 class MarketUnavailable(ValueError):
@@ -108,6 +116,7 @@ class PublicAPI:
         self.request_control = RequestControl()
         self.request_retries = 2
         self.cache = {}
+        self._resolved_activity_wallets = {}
 
     def get(self, base, path, **params):
         url = base + path
@@ -136,8 +145,18 @@ class PublicAPI:
 
     def resolve(self, trader):
         wallet = trader.get('wallet', '').lower()
-        if re.fullmatch(r'0x[0-9a-f]{40}', wallet):
-            return wallet
+        if _WALLET.fullmatch(wallet):
+            alternative=(trader.get('walletAddress') or trader.get('wallet_address') or
+                         trader.get('alternateWalletAddress') or trader.get('alternate_wallet_address'))
+            alternative=str(alternative or '').strip().lower()
+            cache_key=(wallet,alternative if _WALLET.fullmatch(alternative) else '')
+            cached=self._resolved_activity_wallets.get(cache_key)
+            if cached:return cached
+            if not _WALLET.fullmatch(alternative) or alternative==wallet:
+                alternative=self._profile_wallet_address(wallet)
+            selected=self._select_activity_wallet(wallet,alternative)
+            self._resolved_activity_wallets[(wallet,alternative)]=selected
+            return selected
         name = trader['profile'].rstrip('/').split('/')[-1].lstrip('@')
         data = self.get(GAMMA, '/public-search', q=name, search_profiles='true', limit_per_type=20)
         hits = {p['proxyWallet'].lower() for p in data.get('profiles', [])
@@ -145,7 +164,65 @@ class PublicAPI:
                 and str(p.get('name', '')).casefold() == name.casefold()}
         if len(hits) != 1:
             raise ValueError(f'Cannot uniquely resolve @{name}; specify wallet in config')
-        return hits.pop()
+        return self.resolve(dict(wallet=hits.pop(),name=trader.get('name',name)))
+
+    @staticmethod
+    def _profile_wallet_address_from_payload(profile):
+        if isinstance(profile,list):profile=profile[0] if profile else {}
+        if not isinstance(profile,dict):return ''
+        value=(profile.get('walletAddress') or profile.get('wallet_address') or
+               profile.get('walletAddressHex') or '')
+        value=str(value).strip().lower()
+        return value if _WALLET.fullmatch(value) else ''
+
+    def _profile_wallet_address(self,wallet):
+        """Read the explicit alternate wallet from the profile anchored by wallet."""
+        try:
+            profile=self.get(GAMMA,'/public-profile',address=wallet)
+            alternate=self._profile_wallet_address_from_payload(profile)
+            if alternate:return alternate
+            if isinstance(profile,list):profile=profile[0] if profile else {}
+            username=str(profile.get('username') or '').strip() if isinstance(profile,dict) else ''
+            if not username:return ''
+            response=self.session.get(
+                'https://polymarket.com/@'+quote(username,safe=''),
+                headers={'accept':'text/html','user-agent':'Mozilla/5.0 (compatible; CryptoCartelRobot/1.0)'},
+                timeout=(5,12))
+            response.raise_for_status()
+            html=response.text.replace('\\"','"')
+            for match in _PROFILE_ADDRESSES.finditer(html):
+                addresses=[str(value or '').lower() for value in match.groups()[1:]]
+                # The page must identify the profile queried by the current
+                # wallet. A matching display name alone is not identity proof.
+                if wallet not in addresses:continue
+                candidate=str(match.group(4) or '').lower()
+                if _WALLET.fullmatch(candidate):return candidate
+        except (requests.RequestException,ValueError,TypeError,KeyError):
+            # Missing profile metadata is not evidence that the configured
+            # address has no trades. The selected wallet remains authoritative.
+            log.debug('Could not resolve alternate profile wallet; retaining configured wallet')
+        return ''
+
+    def _activity_state(self,wallet):
+        """Return True/False for a valid activity response, None on uncertainty."""
+        try:
+            payload=self.get(DATA,'/v2/activity',user=wallet,limit=1)
+        except (requests.RequestException,ValueError,TypeError):
+            return None
+        if isinstance(payload,dict) and isinstance(payload.get('data'),list):
+            return bool(payload['data'])
+        if isinstance(payload,list):return bool(payload)
+        return None
+
+    def _select_activity_wallet(self,current,alternative):
+        current=current.lower()
+        alternative=str(alternative or '').lower()
+        if not _WALLET.fullmatch(alternative) or alternative==current:return current
+        current_active=self._activity_state(current)
+        # An API error/timeout is unknown, never proof of an empty wallet.
+        if current_active is not False:return current
+        if self._activity_state(alternative) is True:return alternative
+        return current
 
     def positions_value(self, wallet):
         response=self.get(DATA,'/v2/value',user=wallet)

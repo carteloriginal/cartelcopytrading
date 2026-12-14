@@ -181,6 +181,17 @@ def apply_instance_config(config, remote):
             raise LicenseError("License API returned duplicate trader names")
         seen_wallets.add(wallet);seen_names.add(name.casefold())
         assigned = dict(name=name, wallet=wallet, multiplier=ratio)
+        # A profile may expose a distinct explicit walletAddress alongside its
+        # selected proxy wallet. Preserve only validated address metadata so
+        # the robot can verify activity before considering that alternative.
+        for key in ("walletAddress", "proxyAddress", "proxyWallet"):
+            value=item.get(key)
+            if value in (None, ""):
+                continue
+            normalized=str(value).strip().lower()
+            if not _WALLET.fullmatch(normalized):
+                raise LicenseError("License API returned invalid trader profile address metadata")
+            assigned[key]=normalized
         item_filters = item.get("marketFilters", item.get("market_filters"))
         if item_filters is not None:
             assigned["marketFilters"] = item_filters

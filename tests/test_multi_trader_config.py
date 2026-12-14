@@ -1,7 +1,7 @@
 import datetime
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cartel.copy import Copier, candidate
 from cartel.license import LicenseError, LicenseSession, apply_instance_config
@@ -133,6 +133,7 @@ class MultiTraderConfigTests(unittest.TestCase):
             dict(name='Trader 1',wallet=wallet(1),multiplier=.1)],
             'assigned_trader':dict(name='Trader 1',wallet=wallet(1),multiplier=.1)}
         bot.store=Store();bot.traders=[('Trader 1',wallet(1))]
+        bot.api=Mock();bot.api.resolve.side_effect=lambda item:item['wallet']
         bot.assigned_traders=list(bot.c['assigned_traders'])
         bot._assigned_source_signature=Copier._source_signature(bot.assigned_traders)
         bot._exclusive_copy_sources=list(bot.traders);bot._source_registry_checked_at=100
