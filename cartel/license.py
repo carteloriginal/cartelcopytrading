@@ -225,6 +225,9 @@ def apply_instance_config(config, remote):
     copy_combos = remote.get("copyCombos", True)
     if not isinstance(copy_combos, bool):
         raise LicenseError("License API returned an invalid combo-market setting")
+    limit_orders=remote.get("limitOrders",False)
+    if not isinstance(limit_orders,bool):
+        raise LicenseError("License API returned an invalid limit-orders setting")
     config["assigned_traders"] = assigned_traders
     config["assigned_trader"] = assigned_traders[0]
     config["ratio"] = ratio
@@ -232,6 +235,11 @@ def apply_instance_config(config, remote):
     config["market_categories"] = categories
     config["copy_combos"] = copy_combos
     config["copy_event_combinations"] = copy_combos
+    config["limit_entry_enabled"] = limit_orders
+    # Service mode keeps maker orders until the configured price trigger.
+    # The timeout-based lifecycle remains available only in standalone mode.
+    config["limit_entry_timeout_seconds"] = 0
+    config["limit_entry_seconds"] = 0
     config["_server_assigned_ratio"] = True
     config["_license_config_updated_at"] = remote.get("updatedAt")
     is_stopped = remote.get("isStopped", False)
@@ -504,7 +512,7 @@ class LicenseSession:
         payload = {"key": self.key, "instanceId": self.instance_id,
                    "instanceNo": self.instance_no}
         if endpoint == "/v1/robot/validate":
-            payload["configCapabilities"] = ["marketFilters"]
+            payload["configCapabilities"] = ["marketFilters", "limitOrders"]
         try:
             response = self._post(
                 self.base_url + endpoint, json=payload,
@@ -585,11 +593,16 @@ class LicenseSession:
         if isinstance(payload.get("instances"), list):
             remote = next((item for item in payload["instances"]
                            if isinstance(item, dict) and
-                           item.get("instanceId") == self.instance_no), None)
+                           item.get("instanceNo",item.get("instanceId")) == self.instance_no), None)
         else:
             remote = payload
-        if not isinstance(remote, dict) or remote.get("instanceId") != self.instance_no:
+        if not isinstance(remote, dict):
             raise LicenseError(f"Robot config API has no settings for instance #{self.instance_no}")
+        remote_id=remote.get("instanceNo",remote.get("instanceId"))
+        if remote_id!=self.instance_no:
+            raise LicenseError(f"Robot config API has no settings for instance #{self.instance_no}")
+        if remote.get("instanceId") is None:
+            remote=dict(remote,instanceId=self.instance_no)
         commands = remote.get("commands") if isinstance(remote.get("commands"), list) else []
         for command in commands:
             if (isinstance(command, dict) and command.get("instanceNo") == self.instance_no
@@ -640,7 +653,7 @@ class LicenseSession:
                 source_assignment_fields={"trader","traders","assignedTraders",
                                           "ratio","marketCategories","marketFilters",
                                           "copyCombos","commands","historyGeneration",
-                                          "isStopped"}
+                                          "isStopped","limitOrders"}
                 if changed and not changed <= source_assignment_fields:
                     self._fatal = "Server instance configuration changed; restart this robot to apply it"
                     self._active = False

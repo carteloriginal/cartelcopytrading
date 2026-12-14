@@ -165,12 +165,25 @@ def load_settings(path, license_config=None, *, standalone=False):
     if license_config is not None:
         from .license import apply_instance_config
         apply_instance_config(c, license_config)
-    enabled=raw.get('limit_entry_enabled',False)
-    if not isinstance(enabled,bool):raise ValueError('limit_entry_enabled must be boolean')
-    c['limit_entry_enabled']=enabled
+    if standalone:
+        enabled=raw.get('limit_entry_enabled',False)
+        if not isinstance(enabled,bool):raise ValueError('limit_entry_enabled must be boolean')
+        c['limit_entry_enabled']=enabled
+    else:
+        # In service mode this switch is owned by the web instance config.
+        # Missing limitOrders on an older server/client is explicitly off.
+        enabled=bool(c.get('limit_entry_enabled',False))
+        c['limit_entry_enabled']=enabled
+        c['limit_entry_timeout_seconds']=0
+        c['limit_entry_seconds']=0
     if not isinstance(c['hide_traders'],bool):raise ValueError('hide_traders must be boolean')
+    if standalone:
+        key='limit_entry_timeout_seconds';value=number(raw.get(key,120))
+        if not value.is_integer() or not 1<=value<=3600:
+            raise ValueError(f'{key} must be an integer from 1 to 3600')
+        c[key]=int(value)
+        c['limit_entry_seconds']=c[key] if enabled else 0
     for key,default,minimum,maximum in (
-        ('limit_entry_timeout_seconds',120,1,3600),
         ('limit_entry_price_offset_cents',2,1,100),
         ('limit_entry_market_move_cents',2,1,100),
         ('stale_entry_max_price_drop_cents',20,0,100),
@@ -179,7 +192,6 @@ def load_settings(path, license_config=None, *, standalone=False):
         if not value.is_integer() or not minimum<=value<=maximum:
             raise ValueError(f'{key} must be an integer from {minimum} to {maximum}')
         c[key]=int(value)
-    c['limit_entry_seconds']=c['limit_entry_timeout_seconds'] if enabled else 0
     from .i18n import LANGUAGES, set_locale
     interface_language=str(c.get('interface_language','ru')).split('-',1)[0].lower()
     if interface_language not in LANGUAGES:raise ValueError('Unsupported interface_language')
@@ -527,11 +539,12 @@ def pending_limit_entry(c,row,book,*,rotation=False):
     limit=float((Decimal(str(raw_limit))/tick).to_integral_value(rounding=ROUND_FLOOR)*tick)
     if limit<=0:return None
     now=time.time()
+    timeout=max(0.,number(c.get('limit_entry_timeout_seconds',0)))
     return dict(condition=row['condition'],token=row['token'],rotation=rotation,
         budget=row['entry_budget'],sources=row['sources'],row=row,limit=limit,
         initial_ask=ask,
         market_trigger_price=ask+c['limit_entry_market_move_cents']/100,
-        created_at=now,deadline=now+c['limit_entry_timeout_seconds'])
+        limit_entry=True,created_at=now,deadline=now+timeout if timeout>0 else None)
 
 
 def annotate_buy_progress(state,condition):
@@ -1201,6 +1214,8 @@ class Copier:
                     store.commit('UNBLOCK_SOURCE',dict(wallet=wallet,name=name))
         self.prune_excluded_positions()
         c['_source_wallets']=dict(self.traders)
+        self._runtime_limit_orders_signature=(c.get('_license_config_updated_at'),
+                                              bool(c.get('limit_entry_enabled',False)))
         from .fresh_entries import FreshEntries
         # Once a BUY is observed, do not expire it solely because an endpoint,
         # balance refresh, or basket preflight was delayed. Entry audit still
@@ -1266,6 +1281,31 @@ class Copier:
         getattr(self,'error_logger',lambda _:None)(
             'LICENSE sources updated | '+', '.join(name for name,_ in active))
         return True
+
+    def refresh_limit_orders_setting(self,*,force=False):
+        """Hot-apply the service-owned limitOrders switch by updatedAt."""
+        guard=self.c.get('_license_guard')
+        if guard is None:return False
+        remote=guard.config
+        updated_at=remote.get('updatedAt')
+        enabled=remote.get('limitOrders',False)
+        if not isinstance(enabled,bool):
+            raise ValueError('License config has an invalid limitOrders setting')
+        signature=(updated_at,enabled)
+        if not force and signature==self._runtime_limit_orders_signature:return False
+        previous=bool(self.c.get('limit_entry_enabled',False))
+        self.c['limit_entry_enabled']=enabled
+        # Service limit orders have no timer fallback. Pending maker orders
+        # remain until the price trigger, source exit, or an explicit disable.
+        self.c['limit_entry_timeout_seconds']=0
+        self.c['limit_entry_seconds']=0
+        self._runtime_limit_orders_signature=signature
+        self.store.display_config=self.c
+        runtime=getattr(self,'runtime',None)
+        if runtime and (force or previous!=enabled):
+            runtime.info('CONTROL limitOrders applied | updatedAt=%s | enabled=%s',
+                         str(updated_at or 'unknown')[:80],enabled)
+        return previous!=enabled
 
     def refresh_copy_source_registry(self):
         now=time.time()
@@ -2077,8 +2117,7 @@ class Copier:
                 if self.c.get('copy_event_combinations') and row.get('event_requirements'):
                     from .events import enter_event
                     if enter_event(self,row,[(dict(condition=k),None,None) for k in groups],groups,counts):continue
-                wait=self.c.get('limit_entry_seconds',0)
-                if wait>0:
+                if self.c.get('limit_entry_enabled',False):
                     pending=pending_limit_entry(self.c,row,book,rotation=True)
                     if pending is None:
                         row.pop('rank');row.update(opened_at=time.time(),marked_at=time.time(),
@@ -2289,7 +2328,7 @@ class Copier:
                         counts['recheck_'+reason] += 1
                     continue
                 if row['condition'] in self.pending() or any(p['condition']==row['condition'] for p in self.store.opened()):continue
-                if self.c.get('limit_entry_seconds',0)>0:
+                if self.c.get('limit_entry_enabled',False):
                     pending=pending_limit_entry(self.c,row,book)
                     if pending is not None:
                         self.execute('PENDING',pending)
@@ -2888,7 +2927,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.68',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.69',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''

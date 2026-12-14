@@ -1439,7 +1439,7 @@ class LiveCopier(Copier):
         # price-move/timeout cancellation, and market fallback. Keep multi-leg
         # baskets on the FOK event path so one leg cannot sit unmatched while
         # another fills.
-        if self.c.get('limit_entry_seconds',0)>0 and not adding and not event_c['_continuing_event']:
+        if self.c.get('limit_entry_enabled',False) and not adding and not event_c['_continuing_event']:
             if len(prepared)==1:
                 from .copy import pending_limit_entry
                 order=prepared[0]
@@ -2652,6 +2652,7 @@ class LiveCopier(Copier):
                 return
             # The license heartbeat can deliver a revised source assignment.
             # Apply it before any fresh-signal checks in this trading cycle.
+            self.refresh_limit_orders_setting()
             self.refresh_assigned_traders()
             # Heartbeat the assigned source claim on every trading tick so
             # another local bot cannot treat an idle copier as stale.
@@ -2766,10 +2767,15 @@ class LiveCopier(Copier):
                         else:
                             self.store.commit('CANCEL_PENDING',dict(condition=cid,retry_after=time.time()+300))
                             continue
-                    # Legacy pendings with a disabled limit timeout are moved
-                    # to a market entry once the source is freshly confirmed.
-                    expired=(time.time()>=p['deadline'] or
-                             self.c.get('limit_entry_seconds',0)<=0)
+                    # Standalone limit entries may fall back after their timer;
+                    # service entries have no timer and use the price trigger.
+                    deadline=p.get('deadline')
+                    service_mode=self.c.get('_license_guard') is not None
+                    expired=(not service_mode and deadline is not None
+                             and time.time()>=float(deadline))
+                    is_limit_entry=bool(p.get('limit_entry') or p.get('initial_ask') is not None
+                                        or p.get('limit') is not None)
+                    limit_orders_disabled=is_limit_entry and not self.c.get('limit_entry_enabled',False)
                     ps=self.groups.get(cid,[])
                     source_at=self.groups_at
                     fast_at,fast_ps=getattr(self,'fast_source_groups',{}).get(cid,(0,[]))
@@ -2782,7 +2788,7 @@ class LiveCopier(Copier):
                     book=self.event_book(p['token'])
                     asks=levels(book,'asks')
                     if not asks:
-                        if fallback_already_started or expired:
+                        if fallback_already_started or expired or limit_orders_disabled:
                             self.stop_market_fallback(cid,p,'no seller asks in the order book',
                                 reason_code='event_empty_book',reason_text='нет предложений в книге ордеров')
                         continue
@@ -2790,7 +2796,7 @@ class LiveCopier(Copier):
                     price_triggered=(trigger_price is not None and
                         asks[0][0]+1e-9>=float(trigger_price))
                     market_fallback=bool(p.get('market_fallback') or p.get('market_attempted')
-                                         or expired or price_triggered)
+                                         or expired or price_triggered or limit_orders_disabled)
                     # A slow source scan is not evidence of an exit. Keep the
                     # limit order, but only cross after a fresh source recheck.
                     if not market_fallback and not sources_fresh and not p.get('market_attempted'):
@@ -2808,7 +2814,9 @@ class LiveCopier(Copier):
                         prior_limit=max(limit_candidates,key=lambda o:o.get('created_at',0),default=None)
                         if market_fallback and not p.get('market_fallback'):
                             fallback_reason=('price trigger' if price_triggered else
-                                             'limit timeout' if expired else 'market fallback')
+                                             'limit timeout' if expired else
+                                             'limit orders disabled' if limit_orders_disabled else
+                                             'market fallback')
                             p=dict(p,market_fallback=True,
                                    market_fallback_started_at=time.time(),
                                    market_fallback_reason=fallback_reason,
@@ -2817,6 +2825,7 @@ class LiveCopier(Copier):
                         if market_fallback:
                             cancel_reason=('price trigger' if price_triggered else
                                 'limit timeout' if expired else
+                                'limit orders disabled' if limit_orders_disabled else
                                 p.get('market_fallback_reason') or 'market fallback')
                         else:
                             cancel_reason='source no longer verified' if not valid else 'market retry requested'
@@ -2941,7 +2950,7 @@ class LiveCopier(Copier):
                     if p.get('market_fallback'):
                         self.defer_market_fallback(cid,p,'order book temporarily unavailable')
                         continue
-                    if time.time()>=p['deadline'] and not self.active(cid):
+                    if p.get('deadline') is not None and time.time()>=float(p['deadline']) and not self.active(cid):
                         self.store.commit('CANCEL_PENDING',dict(condition=cid,reason='deadline: fresh book unavailable',retry_after=time.time()+300))
                 except MarketUnavailable as exc:
                     if p.get('market_fallback'):
@@ -2967,7 +2976,7 @@ class LiveCopier(Copier):
                         self.defer_market_fallback(cid,p,reason)
                         continue
                     self.execution_errors.append('LIVE pending '+cid+': '+str(exc))
-                    if time.time()>=p['deadline'] and not self.active(cid):
+                    if p.get('deadline') is not None and time.time()>=float(p['deadline']) and not self.active(cid):
                         self.store.commit('CANCEL_PENDING',dict(condition=cid,retry_after=time.time()+300))
         except InventoryWait as exc:
             pos=self.store.state.get('positions',{}).get(exc.condition,{})
@@ -3214,6 +3223,7 @@ def run_live(c,once=False,check=False):
                 remote=c['_license_guard'].refresh_instance_config(
                     preserve_history_generation=True)
                 apply_instance_config(c,remote)
+                bot.refresh_limit_orders_setting(force=True)
                 bot.refresh_assigned_traders()
                 return remote
             def after_resume():

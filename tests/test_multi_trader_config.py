@@ -69,13 +69,14 @@ class MultiTraderConfigTests(unittest.TestCase):
                 now+600,timezone.utc).isoformat(),accessToken='x'*40)
             with patch('cartel.license.time.time',return_value=now):
                 session._accept(result,initial=True,remote_config=remote_config(1))
-            updated=dict(remote_config(2),updatedAt='changed')
+            updated=dict(remote_config(2),updatedAt='changed',limitOrders=True)
             renewed=dict(result,leaseExpiresAt=datetime.fromtimestamp(
                 now+630,timezone.utc).isoformat())
             with patch('cartel.license.time.time',return_value=now+30):
                 session._accept(renewed,remote_config=updated)
             self.assertIsNone(session._fatal)
             self.assertEqual(len(session.config['traders']),2)
+            self.assertTrue(session.config['limitOrders'])
         finally:
             session._stop.set()
 

@@ -14,16 +14,52 @@ class Response:
 
 
 class LicenseControlTests(unittest.TestCase):
+    def test_validate_requests_limit_orders_config_capability(self):
+        calls=[]
+        class ValidateResponse:
+            status_code=200
+            headers={}
+            def json(self):return {"valid":True}
+        session=LicenseSession(2,key="a"*64,
+            post=lambda url,**kwargs:(calls.append((url,kwargs)) or ValidateResponse()),
+            get=lambda *args,**kwargs:None)
+        try:
+            session._request("/v1/robot/validate")
+            self.assertEqual(calls[0][1]["json"]["configCapabilities"],
+                             ["marketFilters","limitOrders"])
+        finally:
+            session._stop.set()
+
+    def test_config_endpoint_reads_instance_limit_orders_from_response(self):
+        calls=[]
+        payload={"instances":[{"instanceNo":2,"limitOrders":True,"updatedAt":"v5"}]}
+        class ConfigResponse:
+            status_code=200
+            headers={}
+            def json(self):return payload
+        session=LicenseSession(2,key="a"*64,
+            config_url="https://cryptocartel.trade/api/robot/config",
+            post=lambda *args,**kwargs:None,
+            get=lambda *args,**kwargs:(calls.append((args,kwargs)) or ConfigResponse()))
+        try:
+            remote=session._request_instance_config()
+            self.assertEqual(remote["instanceId"],2)
+            self.assertTrue(remote["limitOrders"])
+            self.assertEqual(calls[0][1]["params"],{"instanceNo":2})
+        finally:
+            session._stop.set()
+
     def test_instance_config_validates_and_exposes_generation_and_commands(self):
         command_id = str(uuid.uuid4())
         remote = valid_config()
         remote.update(historyGeneration=8, commands=[{
             "commandId": command_id, "instanceNo": 1,
             "command": "RESET", "targetGeneration": 9,
-        }])
+        }],limitOrders=True)
         result = apply_instance_config({}, remote)
         self.assertEqual(result["history_generation"], 8)
         self.assertEqual(result["commands"][0]["commandId"], command_id)
+        self.assertTrue(result["limit_entry_enabled"])
 
     def test_instance_config_accepts_database_generation_spelling(self):
         command_id = str(uuid.uuid4())
