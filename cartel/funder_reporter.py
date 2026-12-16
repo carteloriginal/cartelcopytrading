@@ -8,12 +8,10 @@ import time
 
 import requests
 from .http import http_session
+from .service_urls import site_api_url
 
 
-REPORT_URL=os.environ.get(
-    "CRYPTOCARTEL_FUNDER_ADDRESS_URL",
-    "https://cryptocartel.trade/api/robot/funder-address",
-)
+REPORT_URL=site_api_url("CRYPTOCARTEL_FUNDER_ADDRESS_URL", "/api/robot/funder-address")
 _FUNDER=re.compile(r"^0x[0-9a-f]{40}$")
 
 
@@ -47,7 +45,7 @@ class FunderAddressReporter:
             try:
                 response=self.session.post(REPORT_URL,json={"funder":self.funder},
                     headers={"Authorization":"Bearer "+token,"Accept":"application/json",
-                             "Origin":"https://cryptocartel.trade"},timeout=(3,6))
+                             "Origin":"https://cryptocartel.market"},timeout=(3,6))
                 if response.status_code==200:return
                 if response.status_code<500 and response.status_code!=429:return
             except requests.exceptions.RequestException:

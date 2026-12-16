@@ -11,11 +11,10 @@ from collections import Counter
 import requests
 from .http import http_session
 from .license import LicenseError, _TemporaryLicenseError
+from .service_urls import site_api_url
 
 
-METRICS_URL = os.environ.get(
-    "CRYPTOCARTEL_METRICS_URL", "https://cryptocartel.trade/api/robot/metrics"
-)
+METRICS_URL = site_api_url("CRYPTOCARTEL_METRICS_URL", "/api/robot/metrics")
 
 _SKIP_REASON_CODES={
     # Keep the legacy capitalization while accepting the lowercase display

@@ -18,10 +18,11 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPSConnection
 from urllib3.connectionpool import HTTPSConnectionPool
+from .service_urls import site_api_url
 
 
 BASE_URL = "https://keys.cryptocartel.cc"
-CONFIG_URL = os.environ.get("CRYPTOCARTEL_CONFIG_URL", "https://cryptocartel.trade/api/robot/config")
+CONFIG_URL = site_api_url("CRYPTOCARTEL_CONFIG_URL", "/api/robot/config")
 HEARTBEAT_SECONDS = 30  # Keep lease renewal responsive; transient errors are retried.
 LEASE_SECONDS = 600  # Must match the server-issued lease duration.
 OFFLINE_GRACE_SECONDS = 600  # Last-known-good config is trusted for at most 10 minutes.
@@ -584,10 +585,30 @@ class LicenseSession:
                 f"(HTTP {response.status_code})",stage="robot_config",
                 http_status=response.status_code,error_code=code
             )
+        content_type=str(response.headers.get("Content-Type", "")).split(";",1)[0].strip().lower()
+        response_prefix=str(getattr(response,"text","")).lstrip()[:80].lower()
+        is_html=(content_type in {"text/html","application/xhtml+xml"} or
+                 response_prefix.startswith(("<!doctype html","<html")))
+        reported_content_type=(content_type if content_type in {"text/html","application/xhtml+xml"}
+                               else "other" if content_type else "unknown")
+        if is_html:
+            logging.getLogger("cartel.live").error(
+                "CONTROL config_rejected | stage=config | httpStatus=200 | errorCode=html_response | contentType=%s | instanceNo=%s",
+                reported_content_type,self.instance_no)
+            raise LicenseError(
+                "Robot config API returned HTML instead of JSON (HTTP 200); check "
+                "CRYPTOCARTEL_CONFIG_URL and use https://cryptocartel.market/api/robot/config",
+                stage="robot_config",http_status=200,error_code="html_response")
         try:
             payload = response.json()
         except (ValueError, requests.exceptions.JSONDecodeError):
-            raise LicenseError("Robot config API returned a non-JSON response") from None
+            logging.getLogger("cartel.live").error(
+                "CONTROL config_rejected | stage=config | httpStatus=200 | errorCode=non_json_response | contentType=%s | instanceNo=%s",
+                reported_content_type,self.instance_no)
+            raise LicenseError(
+                "Robot config API returned a non-JSON response (HTTP 200); check "
+                "CRYPTOCARTEL_CONFIG_URL",
+                stage="robot_config",http_status=200,error_code="non_json_response") from None
         if not isinstance(payload, dict):
             raise LicenseError("Robot config API returned an invalid response")
         if isinstance(payload.get("instances"), list):

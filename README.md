@@ -2,7 +2,7 @@
 
 Live Polymarket copy-trading software. It can submit real orders and use funds in the configured wallet. The source is available at [GitHub](https://github.com/carteloriginal/polymarketcopytrading).
 
-Website: [cryptocartel.trade](https://cryptocartel.trade)
+Website: [cryptocartel.market](https://cryptocartel.market)
 
 ## Requirements
 

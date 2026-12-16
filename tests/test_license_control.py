@@ -2,7 +2,8 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-from cartel.license import LicenseSession, apply_instance_config
+from cartel.license import CONFIG_URL, LicenseError, LicenseSession, apply_instance_config
+from cartel.service_urls import site_api_url
 from test_license_lease import valid_config
 
 
@@ -14,6 +15,18 @@ class Response:
 
 
 class LicenseControlTests(unittest.TestCase):
+    def test_site_api_url_migrates_only_the_exact_legacy_endpoint(self):
+        with patch.dict("os.environ", {
+            "CRYPTOCARTEL_CONFIG_URL":"https://cryptocartel.trade/api/robot/config",
+        }):
+            self.assertEqual(site_api_url("CRYPTOCARTEL_CONFIG_URL","/api/robot/config"),
+                             "https://cryptocartel.market/api/robot/config")
+        with patch.dict("os.environ", {
+            "CRYPTOCARTEL_CONFIG_URL":"https://staging.example/api/robot/config",
+        }):
+            self.assertEqual(site_api_url("CRYPTOCARTEL_CONFIG_URL","/api/robot/config"),
+                             "https://staging.example/api/robot/config")
+
     def test_validate_requests_limit_orders_config_capability(self):
         calls=[]
         class ValidateResponse:
@@ -35,17 +48,36 @@ class LicenseControlTests(unittest.TestCase):
         payload={"instances":[{"instanceNo":2,"limitOrders":True,"updatedAt":"v5"}]}
         class ConfigResponse:
             status_code=200
-            headers={}
+            headers={"Content-Type":"application/json"}
             def json(self):return payload
+            text='{"instances":[]}'
         session=LicenseSession(2,key="a"*64,
-            config_url="https://cryptocartel.trade/api/robot/config",
             post=lambda *args,**kwargs:None,
             get=lambda *args,**kwargs:(calls.append((args,kwargs)) or ConfigResponse()))
         try:
             remote=session._request_instance_config()
+            self.assertEqual(CONFIG_URL,"https://cryptocartel.market/api/robot/config")
+            self.assertEqual(calls[0][0][0],"https://cryptocartel.market/api/robot/config")
             self.assertEqual(remote["instanceId"],2)
             self.assertTrue(remote["limitOrders"])
             self.assertEqual(calls[0][1]["params"],{"instanceNo":2})
+        finally:
+            session._stop.set()
+
+    def test_config_endpoint_reports_html_response_clearly(self):
+        calls=[]
+        class HtmlResponse:
+            status_code=200
+            headers={"Content-Type":"text/html; charset=utf-8"}
+            text="<!doctype html><html><title>Not found</title></html>"
+        session=LicenseSession(1,key="a"*64,
+            get=lambda *args,**kwargs:(calls.append((args,kwargs)) or HtmlResponse()),
+            post=lambda *args,**kwargs:None)
+        try:
+            with self.assertRaisesRegex(LicenseError,"HTML instead of JSON") as raised:
+                session._request_instance_config()
+            self.assertEqual(raised.exception.error_code,"html_response")
+            self.assertEqual(calls[0][0][0],"https://cryptocartel.market/api/robot/config")
         finally:
             session._stop.set()
 
@@ -80,13 +112,13 @@ class LicenseControlTests(unittest.TestCase):
 
         session = LicenseSession(
             1, key="a" * 64,
-            config_url="https://cryptocartel.trade/api/robot/config",
+            config_url="https://cryptocartel.market/api/robot/config",
             post=post, get=lambda *args, **kwargs: None,
         )
         try:
             command_id = str(uuid.uuid4())
             result = session.acknowledge_command(command_id, "applied")
-            self.assertEqual(calls[0][0], "https://cryptocartel.trade/api/robot/control/ack")
+            self.assertEqual(calls[0][0], "https://cryptocartel.market/api/robot/control/ack")
             self.assertEqual(calls[0][1]["headers"]["Authorization"], "Bearer " + "a" * 64)
             self.assertEqual(calls[0][1]["json"], {
                 "instanceNo": 1, "commandId": command_id, "status": "applied",
@@ -101,7 +133,7 @@ class LicenseControlTests(unittest.TestCase):
     def test_config_refresh_can_compare_server_generation_without_advancing_local(self):
         session = LicenseSession(
             1, key="a" * 64,
-            config_url="https://cryptocartel.trade/api/robot/config",
+            config_url="https://cryptocartel.market/api/robot/config",
             post=lambda *args, **kwargs: None,
             get=lambda *args, **kwargs: None,
         )
