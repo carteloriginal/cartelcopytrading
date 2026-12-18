@@ -2805,13 +2805,16 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
         if hyperlinks and color and owner_wallet and identity!='—':
             owner_tint+=link_escape('https://polymarket.com/profile/'+owner_wallet)
         tokens=str(min(9999,max(0,math.floor(p['quantity']+1e-8))))
-        parts=[(f'{index+1:3} ' if show_number else '',DARK_GREY),(side,tint),
+        number_text=(f'{index+1:2} ' if index+1<100 else f'{index+1} ') if show_number else ''
+        parts=[(number_text,DARK_GREY),(side,tint),
                (field(tokens,4),tint),
-               (right_field(entry_price,6),GREY),(' ',GREY),
-               (right_field(current_price,6),bid_tint),
-               (right_field(profit,7),GREEN if value is not None and value>0 else RED if value is not None and value<0 else GREY)]
+               (right_field(entry_price,5),GREY),(' ',GREY),
+               (right_field(current_price,5),bid_tint),
+               (right_field(profit,6),GREEN if value is not None and value>0 else RED if value is not None and value<0 else GREY)]
         owner_index=None
-        if len(c.get('traders') or [])>1:
+        # Keep room for the market link on narrower terminals. Ownership is
+        # already visible in the trader status rows below the dashboard.
+        if len(c.get('traders') or [])>1 and cell_width>=37:
             owner_index=len(parts)
             owner=str(identity).zfill(2) if str(identity).isdigit() else str(identity)
             owner_key=str(identity).strip().casefold()
@@ -2837,7 +2840,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
             url=polymarket_market_url(p.get('event_key'),p.get('slug'))
             if url:title_tint+=link_escape(url)
         if cell_width>used:
-            title_text=compact(title,cell_width-used)
+            title_text=compact(title,5)
             parts.append((title_text,title_tint))
             parts.append((' '*max(0,cell_width-used-cells(title_text)),GREY))
         # Clip each cell independently to preserve the four-column grid.
@@ -2918,7 +2921,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.74',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.75',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''
