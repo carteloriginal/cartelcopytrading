@@ -77,6 +77,25 @@ def sell_quantity(desired, held):
     return float(Decimal(str(min(desired,held))).quantize(Decimal('.01'),rounding=ROUND_DOWN))
 
 
+def manual_protected_quantity(pos):
+    """Inventory from manual buys that source-following must never sell."""
+    try:
+        held=max(0.0,float(pos.get('quantity',0) or 0))
+        protected=max(0.0,float(pos.get('manual_protected_quantity',0) or 0))
+    except (TypeError,ValueError):
+        return 0.0
+    if not math.isfinite(held) or not math.isfinite(protected):
+        return 0.0
+    return min(held,protected)
+
+
+def managed_position_quantity(pos):
+    """Tracked shares excluding the manual inventory protected from sells."""
+    try:held=max(0.0,float(pos.get('quantity',0) or 0))
+    except (TypeError,ValueError):return 0.0
+    return max(0.0,held-manual_protected_quantity(pos))
+
+
 def active_event_orders(state, key):
     if not key:return ()
     return tuple(o for o in state.get('live_orders',{}).values()

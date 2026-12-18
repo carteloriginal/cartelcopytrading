@@ -909,6 +909,12 @@ class ActivityWatch:
                         from .events import service_event_intents
                         service_event_intents(bot,[(names[wallet],rows)],groups,counts,errors,
                                               snapshot_at=at,event_keys=event_keys)
+                        # Reconcile a known open leg directly from this
+                        # event-scoped source snapshot. Basket intent planning
+                        # may wait for sibling legs, but a confirmed change to
+                        # an already-held token has its own proportional target.
+                        bot.follow_additions([(names[wallet],rows)],groups,counts,errors,
+                                             only_conditions=owned,snapshot_at=at)
                     elif rows and getattr(bot,'signal_watch',None):
                         source_name=names.get(wallet)
                         fresh_unheld_buy=any(p.get('_activity_buy_confirmed') and
@@ -925,6 +931,8 @@ class ActivityWatch:
                             from .events import service_event_intents
                             service_event_intents(bot,[(source_name,rows)],groups,counts,errors,
                                                   snapshot_at=at,event_keys=event_keys)
+                            bot.follow_additions([(source_name,rows)],groups,counts,errors,
+                                                 only_conditions=owned,snapshot_at=at)
                         else:
                             # A confirmed BUY into a token with no local open
                             # lot is a fresh full-position entry, even when a

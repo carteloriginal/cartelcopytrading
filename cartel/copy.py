@@ -1494,7 +1494,7 @@ class Copier:
             if not check(self,key,rows,rows):return
         self.store.commit('EVENT_BUY',dict(rows=rows,event_key=key,action='ADD_BUY' if adding else 'BUY'))
 
-    def event_busy(self,cid):
+    def event_busy(self,cid,existing_add=False):
         if getattr(self,'merger',None) and self.merger.busy(cid):return True
         pos=self.store.state['positions'].get(cid,{})
         key=pos.get('event_key')
@@ -1503,7 +1503,11 @@ class Copier:
         if event_is_stopped(pos.get('event_key'),self.store.state.get('manual_event_exits',{})):return True
         if pos.get('event_foreign_source'):return True
         if pos.get('event_key') and any(p.get('event_key')==pos['event_key'] and p.get('event_foreign_source') for p in self.store.opened()):return True
-        return any(cid in b['conditions'] and b['status'] not in ('complete','aborted') for b in self.store.state.get('event_orders',{}).values())
+        # A stale basket lifecycle record may linger after its orders have
+        # finished. It must not permanently block topping up an already-open
+        # leg whose source target is independently known.
+        return (not existing_add and any(cid in b['conditions'] and b['status'] not in ('complete','aborted')
+                for b in self.store.state.get('event_orders',{}).values()))
 
     def execute(self, kind, data):
         guard=self.c.get('_license_guard')
@@ -1684,15 +1688,11 @@ class Copier:
     def follow_additions(self,holdings,groups,counts,errors,*,only_conditions=None,snapshot_at=None):
         holdings=self.token_holdings(holdings)
         if not self.c.get('follow_source_additions',False):return
-        # Both-outcome portfolios are reconciled by service_event_intents.
-        # A second add planner used to generate competing targets/attempts.
-        if self.c.get('copy_both_outcomes'):return
         by_name=dict(holdings);stamp=snapshot_at if snapshot_at is not None else time.time()
         if time.time()-stamp>180:return
         # A partial source scan can authorize exits, never additional exposure.
         if not self.c.get('copy_both_outcomes') and any(name not in by_name for name,_ in self.traders):return
         observations=self.store.state.setdefault('source_add_observations',{})
-        event_plans=collections.defaultdict(list);event_required=collections.defaultdict(set)
         for pos in list(self.store.opened()):
             cid=pos['condition'];names=pos.get('sources',[])
             key=next((p.get('_event_key') for p in groups.get(cid,[]) if p.get('_event_key')),pos.get('event_key')) if self.c.get('copy_event_combinations') else None
@@ -1700,26 +1700,26 @@ class Copier:
             if scale:names=[scale['source']]
             if scale and stamp<scale.get('budget_snapshot_at',0):continue
             if any(n not in by_name for n in names):continue
-            if key and any(not any(q['condition']==leg['condition'] and q['token']==leg['token'] for q in self.store.opened())
-                for p in groups.get(cid,[]) if p['source'] in names for leg in p.get('_event_legs',[])):
-                continue # Missing legs and additions must share one basket budget.
-            if self.event_busy(cid):continue
+            if self.event_busy(cid,existing_add=True):continue
             if not self.entry_row_allowed(pos):continue
             if only_conditions is not None and cid not in only_conditions:continue
             if not names or cid in self.pending() or (hasattr(self,'active') and self.active(cid)):continue
             previous=observations.get(cid,{})
             if stamp<=previous.get('at',0):continue
+            # Existing positions can outlive entry eligibility and therefore
+            # disappear from entry_groups. Their current source inventory is
+            # still sufficient for a target-size reconciliation.
             ps=groups.get(cid,[])
+            if not ps:
+                ps=[dict(row,source=name) for name in names for row in by_name.get(name,[])
+                    if row.get('conditionId')==cid and number(row.get('size',0))>0.05]
             conflict=any(x.get('conditionId')==cid and number(x.get('size',0))>.05 and str(x.get('asset'))!=pos['token']
                          for rows in by_name.values() for x in rows)
             if conflict or not ps or any(str(x['asset'])!=pos['token'] for x in ps):
                 observations.pop(cid,None);continue
             sizes={n:sum(number(x.get('size',0)) for x in by_name[n] if x.get('conditionId')==cid and str(x.get('asset'))==pos['token']) for n in names}
-            base=pos.get('source_add_sizes',pos.get('source_sizes',{}))
             signature=tuple((n,round(sizes[n],6)) for n in names)
-            old_signature=tuple(tuple(x) for x in previous.get('signature',[]))
-            count=previous.get('count',0)+1 if old_signature==signature and stamp-previous.get('at',0)<=600 else 1
-            observations[cid]=dict(signature=signature,count=count,at=stamp)
+            observations[cid]=dict(signature=signature,at=stamp)
             leader=scale['source'] if scale else self.c.get('assigned_trader',{}).get('name')
             ratio=scale['factor'] if scale else pos.get('copy_ratio')
             if ratio is None and leader:
@@ -1732,10 +1732,7 @@ class Copier:
                 counts['trader_scale_waiting']+=1;continue
             logical_held=logical_position_quantity(self.store.state,pos)
             deficit=target-logical_held
-            increase=deficit/logical_held if logical_held else (1. if deficit>0 else 0.)
-            if key and deficit>1e-8:event_required[key].add(cid)
             if deficit<=1e-8:continue
-            if count<2 and pos['token'] not in getattr(self,'_confirmed_activity_tokens',set()):continue
             source_rows=[x for x in ps if x.get('source') in names]
             priced=[(number(x.get('size',0)),number(x.get('avgPrice',x.get('avg_price',0))))
                     for x in source_rows if number(x.get('size',0))>0 and
@@ -1771,25 +1768,13 @@ class Copier:
                             event_scale_record=scale,event_source=leader,sources=names,copy_ratio=ratio)
                 if scale and self.c.get('preserve_source_coverage'):
                     data['basket_source']=[copy.deepcopy(p) for p in by_name.get(scale['source'],[]) if p.get('_event_key')==key]
-                if key:
-                    required=[leg for p in ps for leg in p.get('_event_legs',[])]
-                    if any(not any(opened['condition']==r['condition'] and opened['token']==r['token'] for opened in self.store.opened()) for r in required):continue
-                    event_plans[key].append(dict(pos,**dict(data,entry_budget=budget)))
-                else:
-                    self.execute('ADD_BUY',data);counts['source_added']+=1
+                # An existing leg has an independently known target. Catch it
+                # up from this fresh source position even when sibling event
+                # legs are missing; the full basket gate applies to new entries.
+                self.execute('ADD_BUY',data);counts['source_added']+=1
             except (MarketUnavailable,StaleBook):pass
             except (requests.RequestException,TimeoutError,ValueError,KeyError,TypeError) as exc:
                 errors.append(f'source add {cid}: {exc}')
-        from .events import EventMinimum
-        for key,rows in event_plans.items():
-            if {r['condition'] for r in rows}!=event_required[key]:continue
-            try:
-                self.execute_event(rows,key,adding=True);counts['source_added']+=len(rows)
-            except InventoryWait as exc:
-                record_inventory_wait(self.store,key,exc.condition or rows[0]['condition'],exc)
-            except EventMinimum:counts['event_minimum']+=1
-            except (requests.RequestException,TimeoutError,ValueError,KeyError,TypeError) as exc:
-                errors.append(f'source event add {key}: {exc}')
 
     def follow_confirmed_source_sell(self, source, trade):
         """Start copying one confirmed source SELL without waiting for a basket snapshot."""
@@ -1859,7 +1844,7 @@ class Copier:
 
     def _follow_sources(self, holdings, groups, counts, errors, *, only_conditions=None, snapshot_at=None,event_keys=None,activity_targets=None):
         """Follow source snapshots or a confirmed per-token SELL activity."""
-        from .reconcile import sell_quantity
+        from .reconcile import sell_quantity,managed_position_quantity,manual_protected_quantity
         if not self.c.get('follow_source_changes'):
             return
         from .reconcile import InventoryWait,record_inventory_wait
@@ -1915,8 +1900,9 @@ class Copier:
                     qty=0.
                 if scale:
                     from .reconcile import quantity_delta
+                    managed=managed_position_quantity(pos)
                     target=scale['factor']*remaining[scale['source']]
-                    qty=quantity_delta(target,pos['quantity'],accepted_buy_excess(self.store.state,pos)).sell
+                    qty=quantity_delta(target,managed,accepted_buy_excess(self.store.state,pos)).sell
                 else:
                     ratio=pos.get('copy_ratio')
                     if ratio is None and sources:
@@ -1925,10 +1911,11 @@ class Copier:
                     if ratio is None or number(ratio)<=0:
                         counts['trader_scale_waiting']+=1
                         observations.pop(cid,None);continue
-                    # Keep the destination at its configured fraction of the
-                    # source's current total, not in coarse 20% sale steps.
+                    # Keep the bot-managed inventory at its configured fraction
+                    # of the source's current total, not in coarse sale steps.
+                    managed=managed_position_quantity(pos)
                     target=number(ratio)*sum(remaining.values())
-                    qty=quantity_delta(target,pos['quantity'],accepted_buy_excess(self.store.state,pos)).sell
+                    qty=quantity_delta(target,managed,accepted_buy_excess(self.store.state,pos)).sell
                 if qty<.01-1e-8:
                     observations.pop(cid,None);continue
                 signature='source-target-reduction'
@@ -1967,10 +1954,10 @@ class Copier:
                     else:floor=max(tick,best-slippage)
                     executable=sellable_bid_quantity(book,qty,floor)
                     if scale:
-                        qty=sell_quantity(min(qty,executable),pos['quantity'])
-                    else:qty=minimum_sale_quantity(qty,pos['quantity'],book)
-                    if not scale:qty=sell_quantity(min(qty,executable),pos['quantity'])
-                    minimum=.01 if scale else min(pos['quantity'],max(5.,number(book.get('min_order_size',5))))
+                        qty=sell_quantity(min(qty,executable),managed)
+                    else:qty=minimum_sale_quantity(qty,managed,book)
+                    if not scale:qty=sell_quantity(min(qty,executable),managed)
+                    minimum=.01 if scale else min(managed,max(5.,number(book.get('min_order_size',5))))
                     if qty<minimum-1e-8:
                         counts['source_exit_waiting']+=1
                         exit_wait(pos,'not enough bid volume within sell slippage',
@@ -1982,8 +1969,9 @@ class Copier:
                     # Fixed-scale reconciliation preserves the source target even
                     # when the sale or the remaining position is worth under $1.
                     rest=pos['quantity']-qty
-                    blocked=(gross is None or proceeds is None or qty<minimum or rest<0)
-                    if not scale:
+                    protected=manual_protected_quantity(pos)
+                    blocked=(gross is None or proceeds is None or qty<minimum or rest<protected-1e-8)
+                    if not scale and protected<=1e-8:
                         blocked=blocked or rest<5-1e-8
                     if blocked:
                         counts['source_exit_waiting']+=1
@@ -2039,6 +2027,9 @@ class Copier:
                 payout=self.api.settlement(cid,pos['token'])
                 if payout is not None:
                     self.execute('SETTLE',dict(condition=cid,payout=payout));continue
+                managed=managed_position_quantity(pos)
+                if managed<=.01:
+                    observations.pop(cid,None);continue
                 book=self.api.book(pos['token'])
                 bids=levels(book,'bids')
                 if not bids:
@@ -2048,9 +2039,9 @@ class Copier:
                 tick=max(.000001,number(book.get('tick_size','.01')))
                 best=bids[0][0]
                 floor=max(tick,best-max(0.,number(self.c.get('live_max_slippage',.02))))
-                executable=sellable_bid_quantity(book,pos['quantity'],floor)
-                qty=sell_quantity(min(pos['quantity'],executable),pos['quantity'])
-                minimum=min(pos['quantity'],max(5.,number(book.get('min_order_size',5))))
+                executable=sellable_bid_quantity(book,managed,floor)
+                qty=sell_quantity(min(managed,executable),managed)
+                minimum=min(managed,max(5.,number(book.get('min_order_size',5))))
                 if qty<minimum-1e-8:
                     counts['source_exit_waiting']+=1
                     exit_wait(pos,'not enough bid volume within sell slippage',
@@ -2927,7 +2918,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.72',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.73',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''
