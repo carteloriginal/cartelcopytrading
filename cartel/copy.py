@@ -2804,9 +2804,9 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
         owner_tint=TRADER_GREEN
         if hyperlinks and color and owner_wallet and identity!='—':
             owner_tint+=link_escape('https://polymarket.com/profile/'+owner_wallet)
-        tokens=str(min(99,max(0,math.floor(p['quantity']+.5))))
+        tokens=str(min(9999,max(0,math.floor(p['quantity']+1e-8))))
         parts=[(f'{index+1:3} ' if show_number else '',DARK_GREY),(side,tint),
-               (field(tokens,2),tint),
+               (field(tokens,4),tint),
                (right_field(entry_price,6),GREY),(' ',GREY),
                (right_field(current_price,6),bid_tint),
                (right_field(profit,7),GREEN if value is not None and value>0 else RED if value is not None and value<0 else GREY)]
@@ -2918,7 +2918,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.73',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.74',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''
@@ -3050,6 +3050,9 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
         if kind=='ENTRY_WAIT':kind_tint=YELLOW
         action_number=action.get('number')
         if kind in ('BUY','BUY_ADD','BUY_MARKET_FULL','BUY_MARKET_PARTIAL') and action.get('condition'):
+            action_number=next((i+1 for i,p in enumerate(slots) if p is not None and
+                p['condition']==action['condition'] and p.get('token')==action.get('token')),action_number)
+        if kind=='INVENTORY_SYNC' and action.get('condition'):
             action_number=next((i+1 for i,p in enumerate(slots) if p is not None and
                 p['condition']==action['condition'] and p.get('token')==action.get('token')),action_number)
         label={'SELL':'SELL FULL','PARTIAL_SELL':'SELL PARTIAL','BUY_ADD':'BUY ADD',
