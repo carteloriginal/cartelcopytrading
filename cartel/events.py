@@ -610,7 +610,14 @@ def enter_event(bot,seed,candidates,groups,counts):
                 row['confirmed_activity_reentry']=True
             if strict:row['basket_source']=basket_source
             if rotating:row['rotation']=True
-            if adding:row['source_add_sizes']={leader:source_qty}
+            if adding:
+                row['source_add_sizes']={leader:source_qty}
+                # Make a source top-up visible before attempting execution.
+                # The signature is the cumulative verified source quantity,
+                # so replaying the same activity history stays idempotent.
+                bot.announce_market(dict(row,position_add=True,
+                    announcement_signature=[(leader,round(source_qty,6))],
+                    source_target_quantity=full_source_target))
             rows.append(row)
         if not rows:
             if state.get('event_scales',{}).get(key)!=scale:

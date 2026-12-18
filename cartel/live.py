@@ -77,6 +77,19 @@ class RoundedQuoteUnavailable(ValueError):
 CASH_RETRY_WINDOW_SECONDS=120
 
 
+def event_source_recheck_required(continuing_event, rows):
+    """Only re-read wallet positions when rows lack confirmed trade evidence.
+
+    Activity audits reconstruct the event's live source quantities directly
+    from confirmed BUY/SELL fills. The positions endpoint may index those
+    fills later, so replacing an activity-derived target with that snapshot
+    can silently erase a valid top-up.
+    """
+    if not continuing_event:
+        return False
+    return not (bool(rows) and all(row.get('source_trade_confirmed') for row in rows))
+
+
 def exact_buy_quantity(quantity, price, *, strict=True):
     """Return an exchange-valid share quantity without reducing the target."""
     p=Decimal(str(price)).normalize();digits=max(0,-p.as_tuple().exponent)
@@ -1279,7 +1292,8 @@ class LiveCopier(Copier):
                 defer('event_entry_not_allowed');return
         if not self.account_ok:
             defer('event_account_wait');return
-        targets=self.refresh_event_targets(key,rows) if event_c['_continuing_event'] else None
+        targets=(self.refresh_event_targets(key,rows)
+                 if event_source_recheck_required(event_c['_continuing_event'],rows) else None)
         if targets is not None:
             rows=[dict(r,target_quantity=targets.get((r['condition'],r['token']),0),
                        source_target_quantity=self.store.state.get('event_intents',{}).get(r['condition'],{}).get('target_quantity',0)) for r in rows
