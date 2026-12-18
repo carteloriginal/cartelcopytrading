@@ -625,6 +625,43 @@ class LiveStore(Store):
                 quantity=actual,previous_quantity=old,
                 text=f'INVENTORY SYNC {old:.4f} → {actual:.4f} tokens | {pos.get("title",p["condition"])}'))
             s['recent_actions']=s['recent_actions'][-100:]
+        elif kind=='LIVE_MANUAL_BUY':
+            pos=s['positions'].get(p['condition'])
+            if not pos or pos.get('status')!='open' or pos.get('token')!=p['token']:
+                raise ValueError('Manual buy sync requires the tracked open token')
+            seen=s.setdefault('manual_buy_keys',[])
+            old=max(0.,number(pos.get('quantity',0)))
+            total=0.
+            metadata=self._market_metadata(pos,p['condition'],p['token'])
+            for fill in sorted(p.get('fills',[]),key=lambda row:number(row.get('trade_at',e['at']))):
+                key=str(fill.get('key') or '')
+                if not key or key in seen:continue
+                quantity=number(fill['quantity']);price=number(fill['price']);fee=max(0.,number(fill.get('fee',0)))
+                if quantity<=0 or not 0<price<1:raise ValueError('Invalid confirmed manual buy fill')
+                gross=quantity*price;debit=gross+fee
+                pos['quantity']=number(pos.get('quantity',0))+quantity
+                pos['cost']=number(pos.get('cost',0))+gross
+                pos['fees']=number(pos.get('fees',0))+fee
+                pos['debit']=number(pos.get('debit',0))+debit
+                pos['initial_quantity']=number(pos.get('initial_quantity',old))+quantity
+                pos['avg_price']=pos['cost']/pos['quantity']
+                if 'entry_fees_total' in pos:pos['entry_fees_total']=number(pos['entry_fees_total'])+fee
+                pos['mark_value']=None;pos['mark_gross']=None;pos['last_quote_value']=None
+                pos['mark_refresh_pending']=True;pos['live_refresh_attempt']=0
+                seen.append(key);total+=quantity
+                self.queue_telemetry(dict(
+                    eventId=hashlib.sha256(f'manual|{key}|BUY'.encode()).hexdigest(),
+                    eventAt=int(number(fill.get('trade_at') or e['at'])),type='BUY',
+                    executionStatus='filled',**metadata,tokens=quantity,price=price,
+                    amount=gross,fee=fee))
+            new=number(pos.get('quantity',0))
+            if total>0:
+                pos['inventory_synced_at']=e['at'];pos['inventory_sync_reason']='confirmed manual buy'
+                s.setdefault('recent_actions',[]).append(dict(
+                    at=e['at'],kind='INVENTORY_SYNC',condition=p['condition'],token=p['token'],
+                    quantity=new,previous_quantity=old,
+                    text=f'INVENTORY SYNC {old:.4f} → {new:.4f} tokens | {pos.get("title",p["condition"])}'))
+                s['recent_actions']=s['recent_actions'][-100:]
         elif kind=='LIVE_ACCOUNT_CLOSE':
             pos=s['positions'].get(p['condition'])
             if not pos or pos.get('status')!='open' or pos.get('token')!=p['token']:
@@ -930,6 +967,28 @@ def matched_fills(order, trades):
         fee=0. if maker else round(qty*fee_per_share(price,order['row']['rate'],order['row']['exponent']),5)
         result.append(dict(order_id=order['id'],key=str(t['id']),quantity=qty,price=price,gross=qty*price,fee=fee))
     return result,unconfirmed,failed
+
+
+def account_trade_legs(trade, wallet, token, side, known_order_ids):
+    """Return this wallet's taker/maker legs for one token and side."""
+    wallet=str(wallet or '').lower();token=str(token or '')
+    side=str(side or '').upper()
+    known={str(value).lower() for value in known_order_ids}
+    legs=[]
+    if (str(trade.get('trader_side') or '').upper()=='TAKER'
+            and str(trade.get('side') or '').upper()==side
+            and str(trade.get('asset_id') or '')==token):
+        order_id=str(trade.get('taker_order_id') or '')
+        if order_id and order_id.lower() not in known:
+            legs.append((order_id,trade.get('size'),trade.get('price'),False))
+    for maker in trade.get('maker_orders',[]) or []:
+        order_id=str(maker.get('order_id') or '')
+        if (str(maker.get('maker_address') or '').lower()==wallet
+                and str(maker.get('asset_id') or '')==token
+                and str(maker.get('side') or '').upper()==side
+                and order_id and order_id.lower() not in known):
+            legs.append((order_id,maker.get('matched_amount'),maker.get('price'),True))
+    return legs
 
 
 class LiveCopier(Copier):
@@ -1638,7 +1697,8 @@ class LiveCopier(Copier):
     def sync_manual_sales(self,force=False):
         if not hasattr(self.gateway,'account_trades'):return
         now=time.time()
-        if not force and now-getattr(self,'manual_checked_at',0)<30:return
+        manual_poll_seconds=max(1.,number(self.c.get('manual_trade_poll_seconds',5)))
+        if not force and now-getattr(self,'manual_checked_at',0)<manual_poll_seconds:return
         self.manual_checked_at=now
         for pos in self.store.opened():
             cid=pos['condition']
@@ -1651,6 +1711,34 @@ class LiveCopier(Copier):
         if not positions:return
         trades=self.gateway.account_trades(min(p['opened_at'] for p in positions))
         known={str(k).lower() for k in self.store.state.get('live_orders',{})}
+        seen_buys=set(self.store.state.get('manual_buy_keys',[]))
+        for pos in positions:
+            cid=pos['condition']
+            if getattr(self,'merger',None) and self.merger.busy(cid):continue
+            # Don't fold an external fill into the local lot while one of the
+            # bot's own orders is still changing that token balance.
+            if self.active(cid) or cid in self.pending():continue
+            buy_fills=[]
+            for trade in trades:
+                if str(trade.get('status','')).upper().replace('TRADE_STATUS_','')!='CONFIRMED':continue
+                at=number(trade.get('match_time',0))
+                if at<pos['opened_at']:continue
+                legs=account_trade_legs(trade,self.gateway.wallet,pos['token'],'BUY',known)
+                if not legs:continue
+                trade_id=str(trade.get('id') or '')
+                if not trade_id:raise ValueError('Manual buy trade missing ID')
+                for order_id,quantity,price,maker in legs:
+                    key=trade_id+':'+order_id.lower()
+                    if key in seen_buys:continue
+                    quantity=number(quantity);price=number(price)
+                    if quantity<=0 or not 0<price<1:raise ValueError('Invalid manual buy fill')
+                    fee=0. if maker else round(quantity*fee_per_share(
+                        min(price,.5),pos['rate'],pos['exponent']),5)
+                    buy_fills.append(dict(key=key,quantity=quantity,price=price,fee=fee,trade_at=at))
+                    seen_buys.add(key)
+            if buy_fills:
+                self.store.commit('LIVE_MANUAL_BUY',dict(
+                    condition=cid,token=pos['token'],fills=buy_fills))
         seen=set(self.store.state.get('manual_sale_keys',[]))
         for pos in positions:
             cid=pos['condition'];fills=[]
