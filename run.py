@@ -5,8 +5,8 @@ import subprocess
 import sys
 
 
-REPOSITORY = "carteloriginal/polymarketcopytrading"
-UPDATE_URL = "https://github.com/carteloriginal/polymarketcopytrading.git"
+REPOSITORY = "carteloriginal/cartelcopytrading"
+UPDATE_URL = "https://github.com/carteloriginal/cartelcopytrading.git"
 
 
 def update_checkout():

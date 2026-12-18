@@ -1,6 +1,6 @@
 # Crypto Cartel Robot
 
-Live Polymarket copy-trading software. It can submit real orders and use funds in the configured wallet. The source is available at [GitHub](https://github.com/carteloriginal/polymarketcopytrading).
+Live Polymarket copy-trading software. It can submit real orders and use funds in the configured wallet. The source is available at [GitHub](https://github.com/carteloriginal/cartelcopytrading).
 
 Website: [cryptocartel.market](https://cryptocartel.market)
 
@@ -37,7 +37,7 @@ The repository is public, so the server can clone it over HTTPS without a GitHub
 
 ```bash
 cd /home/cartel
-git clone https://github.com/carteloriginal/polymarketcopytrading.git bot1
+git clone https://github.com/carteloriginal/cartelcopytrading.git bot1
 cd /home/cartel/bot1
 python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
@@ -52,7 +52,7 @@ If an earlier install already created `/home/cartel/bot1/polymarketcopytrading`,
 ```bash
 cd /home/cartel
 rm -rf -- /home/cartel/bot1
-git clone https://github.com/carteloriginal/polymarketcopytrading.git bot1
+git clone https://github.com/carteloriginal/cartelcopytrading.git bot1
 cd /home/cartel/bot1
 ```
 
@@ -101,7 +101,7 @@ Each bot needs its own directory, `.env`, `instance.yaml`, virtual environment, 
 
 ```bash
 cd /home/cartel
-git clone https://github.com/carteloriginal/polymarketcopytrading.git bot2
+git clone https://github.com/carteloriginal/cartelcopytrading.git bot2
 cd /home/cartel/bot2
 python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
