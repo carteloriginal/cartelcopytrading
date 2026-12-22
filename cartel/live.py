@@ -482,6 +482,34 @@ class LiveStore(Store):
                     marketUrl=('https://polymarket.com/event/'+slug) if slug else '',
                     outcome=str(row.get('outcome') or ''))
 
+    def _queue_limit_order_event(self,e,order,event_type,execution_status,*,
+                                 remaining=None,reason=None,previous_price=None):
+        """Queue one durable, idempotent lifecycle event for a maker BUY."""
+        requested=max(0.,number(order.get('quantity',0)))
+        limit_price=max(0.,number(order.get('price',0)))
+        if remaining is None:
+            remaining=max(0.,requested-number(order.get('accounted',0)))
+        else:
+            remaining=max(0.,number(remaining))
+        status={'LIMIT_ORDER_PLACED':'placed','LIMIT_ORDER_UPDATED':'updated',
+                'LIMIT_ORDER_CANCELLED':'cancelled'}[event_type]
+        details=dict(orderType='limit',orderId=str(order.get('id') or ''),
+            limitOrderStatus=status,limitPrice=limit_price,
+            requestedTokens=requested,remainingTokens=remaining)
+        if previous_price is not None:details['previousPrice']=number(previous_price)
+        if reason is not None:details['reason']=str(reason)[:160]
+        # Lifecycle IDs are stable across journal replay and unique per event
+        # transition. The journal sequence also distinguishes repeated reprices.
+        identity=hashlib.sha256(
+            f"limit-order|{event_type}|{order.get('id')}|{e['seq']}".encode()).hexdigest()
+        row=order.get('row') or {}
+        tokens=remaining if event_type=='LIMIT_ORDER_CANCELLED' else requested
+        self.queue_telemetry(dict(eventId=identity,eventAt=int(e['at']),
+            type=event_type,executionStatus=execution_status,
+            **self._market_metadata(row,order.get('condition',''),order.get('token','')),
+            tokens=tokens,price=limit_price,amount=tokens*limit_price,fee=0.,
+            details=details))
+
     def apply(self,e):
         s=self.state;p=e['data'];kind=e['type']
         if kind=='TELEMETRY_ACK':
@@ -806,7 +834,14 @@ class LiveStore(Store):
             if floor and str(floor.get('token') or '')==token:
                 s['entry_price_floor'].pop(cid,None)
         elif kind=='LIVE_ORDER':
+            previous=s.setdefault('live_orders',{}).get(p['id'])
             s.setdefault('live_orders',{})[p['id']]=p
+            if (previous and previous.get('maker') and previous.get('side')=='BUY'
+                    and p.get('maker') and p.get('side')=='BUY'
+                    and previous.get('limit_logged') and p.get('acknowledged')
+                    and abs(number(previous.get('price'))-number(p.get('price')))>1e-9):
+                self._queue_limit_order_event(e,p,'LIMIT_ORDER_UPDATED','updated',
+                    previous_price=previous.get('price'))
             if p.get('source_add_sizes'):
                 # Persist the consumed source increase with the signed order,
                 # before posting: an uncertain response must never buy twice.
@@ -815,6 +850,12 @@ class LiveStore(Store):
             order=s['live_orders'].get(p['order_id'])
             if order and not order.get('limit_logged'):
                 order['limit_logged']=True
+                previous_price=order.get('limit_previous_price')
+                if previous_price is None:
+                    self._queue_limit_order_event(e,order,'LIMIT_ORDER_PLACED','placed')
+                else:
+                    self._queue_limit_order_event(e,order,'LIMIT_ORDER_UPDATED','updated',
+                        previous_price=previous_price)
                 row=order.get('row',{})
                 s.setdefault('recent_actions',[]).append(dict(at=e['at'],kind='LIMIT_PLACED',
                     condition=order['condition'],token=order['token'],quantity=order['quantity'],
@@ -826,6 +867,8 @@ class LiveStore(Store):
             order=s['live_orders'].get(p['order_id'])
             if order and not order.get('limit_cancel_logged'):
                 order['limit_cancel_logged']=True
+                self._queue_limit_order_event(e,order,'LIMIT_ORDER_CANCELLED','cancelled',
+                    remaining=p.get('remaining_quantity'),reason=p.get('reason') or 'not filled')
                 row=order.get('row',{})
                 s.setdefault('recent_actions',[]).append(dict(at=e['at'],kind='LIMIT_CANCELLED',
                     condition=order['condition'],token=order['token'],
@@ -963,10 +1006,21 @@ class LiveStore(Store):
             event_type='BUY' if order['side']=='BUY' else 'SELL'
             event_tokens=(qty-fee/p['price'] if order['side']=='BUY' and order.get('version')==1 else qty)
             metadata=self._market_metadata(row,cid,order['token'])
-            self.queue_telemetry(dict(eventId=hashlib.sha256(
+            limit_details=None
+            if order.get('maker') and order['side']=='BUY':
+                remaining=max(0.,number(order.get('quantity',0))-
+                    number(order.get('accounted',0))-number(qty))
+                limit_details=dict(orderType='limit',
+                    limitOrderStatus='partial' if remaining>1e-6 else 'filled',
+                    orderId=str(order['id']),limitPrice=number(order.get('price',0)),
+                    requestedTokens=number(order.get('quantity',0)),
+                    remainingTokens=remaining)
+            fill_event=dict(eventId=hashlib.sha256(
                 f"{order['id']}|{p['key']}|{event_type}".encode()).hexdigest(),
                 eventAt=int(e['at']),type=event_type,executionStatus='filled',**metadata,
-                tokens=event_tokens,price=p['price'],amount=gross,fee=fee))
+                tokens=event_tokens,price=p['price'],amount=gross,fee=fee)
+            if limit_details is not None:fill_event['details']=limit_details
+            self.queue_telemetry(fill_event)
             order.setdefault('fills',[]).append(p['key'])
             order['accounted']=order.get('accounted',0)+qty
             s.setdefault('recent_live_fills',[]).append(dict(at=e['at'],order_id=order['id'],side=order['side'],quantity=qty))
@@ -2603,10 +2657,22 @@ class LiveCopier(Copier):
 
     def submit(self,cid,token,side,price,qty,maker,row,*,exact_quantity=False,**extra):
         row=dict(row,source_wallets={n:dict(self.traders)[n] for n in row.get('sources',[])})
+        pending_created_at=extra.pop('limit_pending_created_at',None)
         market=self.api.market_fresh(cid)
         position_id=protocol_v2_position_id(market,token)
         o=self.gateway.prepare(token,side,price,qty,maker,
                                exact_quantity=exact_quantity,position_id=position_id)
+        if maker and side=='BUY' and pending_created_at is not None:
+            previous=max((item for item in self.store.state.get('live_orders',{}).values()
+                if item.get('maker') and item.get('side')=='BUY'
+                and item.get('condition')==cid and item.get('token')==token
+                and item.get('limit_logged') and item.get('limit_cancel_logged')
+                and number(item.get('created_at',0))>=number(pending_created_at)
+                and abs(number(item.get('price'))-number(price))>1e-9),
+                key=lambda item:number(item.get('created_at',0)),default=None)
+            if previous:
+                o['limit_previous_price']=number(previous.get('price'))
+                o['limit_previous_order_id']=str(previous.get('id') or '')
         o.update(condition=cid,row=copy.deepcopy(row),created_at=time.time(),accounted=0.,fills=[],**extra)
         self.store.commit('LIVE_ORDER',o) # durable before the first network mutation
         self.sync_order(o,first_submission=True)
@@ -2745,7 +2811,8 @@ class LiveCopier(Copier):
             if current:self.store.commit('PENDING',dict(current,market_attempted=True))
         self.submit(p['condition'],p['token'],'BUY',price,qty,maker,row,
                     exact_quantity=not maker and qty>=float(book.get('min_order_size',5)),
-                    limit_fallback_of=(p.get('limit_fallback_of') if not maker else None))
+                    limit_fallback_of=(p.get('limit_fallback_of') if not maker else None),
+                    limit_pending_created_at=(p.get('created_at') if maker else None))
 
     def entry_sources(self,groups):
         self.groups=copy.deepcopy(groups);self.groups_at=time.time()
