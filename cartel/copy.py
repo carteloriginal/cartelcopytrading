@@ -1122,6 +1122,63 @@ class RuntimeErrors(list):
         for error in errors:self.append(error)
 
 
+def rename_source_labels(value, renames, wallet_names):
+    """Update display-name references in state without changing wallet IDs."""
+    renames={str(old):str(new) for old,new in (renames or {}).items() if old and new}
+    wallet_names={str(wallet).strip().lower():str(name)
+                  for wallet,name in (wallet_names or {}).items() if wallet and name}
+    scalar_fields={'event_source','source','source_name','copy_source','sourceName','leader'}
+    list_fields={'sources','sourceNames','rotation_sources'}
+    mapping_fields={'source_sizes','source_avg','source_add_sizes','budget_source_sizes'}
+
+    def visit(item,inherited):
+        if isinstance(item,list):
+            for index,child in enumerate(item):
+                if isinstance(child,str) and child in inherited:
+                    item[index]=inherited[child]
+                else:item[index]=visit(child,inherited)
+            return item
+        if isinstance(item,tuple):
+            return tuple(inherited.get(child,child) if isinstance(child,str)
+                         else visit(child,inherited) for child in item)
+        if not isinstance(item,dict):return item
+        local=dict(inherited)
+        current_wallets=item.get('source_wallets')
+        if isinstance(current_wallets,dict):
+            for old,wallet in current_wallets.items():
+                new=wallet_names.get(str(wallet or '').strip().lower())
+                if new:local[str(old)]=new
+        updated={}
+        for key,child in item.items():
+            if key=='source_wallets' and isinstance(child,dict):
+                mapped={}
+                for old,wallet in child.items():
+                    new=wallet_names.get(str(wallet or '').strip().lower(),local.get(str(old),old))
+                    mapped[new]=wallet
+                updated[key]=mapped
+            elif key in list_fields and isinstance(child,list):
+                updated[key]=[local.get(value,value) if isinstance(value,str)
+                              else visit(value,local) for value in child]
+            elif key in mapping_fields and isinstance(child,dict):
+                def remap_keys(mapping):
+                    result={}
+                    for name,entry in mapping.items():
+                        new_name=local.get(str(name),name)
+                        if isinstance(entry,dict):entry=remap_keys(entry)
+                        else:entry=visit(entry,local)
+                        result[new_name]=entry
+                    return result
+                updated[key]=remap_keys(child)
+            elif key in scalar_fields and isinstance(child,str):
+                updated[key]=local.get(child,child)
+            else:
+                updated[key]=visit(child,local)
+        item.clear();item.update(updated)
+        return item
+
+    return visit(value,renames)
+
+
 class Copier:
     def __init__(self, c, api, store):
         # Market metadata and settlement status change rarely; books stay uncached.
@@ -1247,7 +1304,38 @@ class Copier:
         signature=self._source_signature(raw_assigned)
         if signature==self._assigned_source_signature:return False
 
-        assigned=[dict(item,wallet=self.api.resolve(item)) for item in raw_assigned]
+        previous_assigned=list(self.assigned_traders)
+        def addresses(item):
+            return {str(item.get(key) or '').strip().lower()
+                    for key in ('wallet','walletAddress','proxyAddress','proxyWallet')
+                    if str(item.get(key) or '').strip()}
+        assigned=[]
+        for item in raw_assigned:
+            identity=addresses(item)
+            previous=next((old for old in previous_assigned
+                           if identity and identity==addresses(old)),None)
+            wallet=(str(previous['wallet']).strip().lower() if previous else self.api.resolve(item))
+            assigned.append(dict(item,wallet=wallet))
+        old_by_wallet={str(item.get('wallet') or '').strip().lower():str(item.get('name') or '')
+                       for item in previous_assigned}
+        new_by_wallet={str(item.get('wallet') or '').strip().lower():str(item.get('name') or '')
+                       for item in assigned}
+        renames={old_by_wallet[wallet]:name for wallet,name in new_by_wallet.items()
+                 if wallet in old_by_wallet and old_by_wallet[wallet]
+                 and old_by_wallet[wallet]!=name}
+        wallet_names={wallet:name for wallet,name in new_by_wallet.items() if wallet and name}
+        if renames:
+            # Persist only a label migration keyed by normalized wallet. It
+            # leaves quantities, targets, orders, and account state untouched.
+            self.store.commit('LIVE_SOURCE_NAMES_UPDATED',dict(
+                renames=renames,walletNames=wallet_names))
+            for attr in ('groups','fast_source_groups','trader_source_snapshots'):
+                cached=getattr(self,attr,None)
+                if cached is not None:
+                    setattr(self,attr,rename_source_labels(cached,renames,wallet_names))
+            watcher=getattr(self,'source_watch',None)
+            if watcher and hasattr(watcher,'rename_sources'):
+                watcher.rename_sources(renames)
         active=[(item['name'],str(item['wallet']).lower()) for item in assigned]
         active_wallets={wallet for _,wallet in active}
         management=[]
@@ -2921,7 +3009,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.76',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.77',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''

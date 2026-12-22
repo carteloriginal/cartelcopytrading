@@ -1,11 +1,14 @@
 import datetime
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
-from cartel.copy import Copier, candidate
+from cartel.copy import Copier, candidate, rename_source_labels
 from cartel.license import LicenseError, LicenseSession, apply_instance_config
 from cartel.trader_scale import configured_multiplier
+from cartel.activity_watch import source_names_by_wallet
+from cartel.live import LiveStore
 
 
 def wallet(index):
@@ -144,6 +147,92 @@ class MultiTraderConfigTests(unittest.TestCase):
         self.assertEqual(bot.traders,[('Trader 3',wallet(3)),('Trader 1',wallet(1))])
         self.assertTrue(Copier.source_entry_allowed(bot,'Trader 3'))
         self.assertFalse(Copier.source_entry_allowed(bot,'Trader 1'))
+
+    def test_display_name_refresh_retags_state_by_wallet_without_restarting(self):
+        old=remote_config(2)
+        old_items=[dict(item,multiplier=.1) for item in old['traders']]
+        new=remote_config(2)
+        new['traders'][0]['name']='Updated Alpha'
+        new['traders'][1]['name']='Updated Beta'
+        new['trader']=new['traders'][0]
+        new['ratio']=.2
+        class Guard:
+            config=new
+        class Store:
+            display_config={}
+            def __init__(self):
+                self.state={
+                    'positions':{'condition':dict(status='open',
+                        event_source='Trader 1',sources=['Trader 1','Trader 2'],
+                        source_wallets={'Trader 1':wallet(1),'Trader 2':wallet(2)},
+                        source_sizes={'Trader 1':100,'Trader 2':50},quantity=20,cost=8)},
+                    'event_scales':{'event':dict(source='Trader 1',
+                        budget_source_sizes={'condition':{'Trader 1':100}})},
+                    'recent_actions':[dict(kind='BUY_ADD',copy_source='Trader 1',
+                        sources=['Trader 1','Trader 2'])]}
+            def opened(self):
+                return [p for p in self.state['positions'].values() if p.get('status')=='open']
+            def commit(self,kind,data):
+                self.asserted_kind=kind
+                self.asserted_data=data
+                rename_source_labels(self.state,data['renames'],data['walletNames'])
+        class SourceWatch:
+            def rename_sources(self,renames):self.renames=dict(renames)
+        class Bot(Copier):pass
+        bot=Copier.__new__(Bot)
+        bot.c={'_license_guard':Guard(),'assigned_traders':old_items,
+               'assigned_trader':old_items[0],'ratio':.1}
+        bot.store=Store();bot.api=Mock()
+        bot.api.resolve.side_effect=lambda item:item['wallet']
+        bot.assigned_traders=old_items
+        bot.traders=[(item['name'],item['wallet']) for item in old_items]
+        bot._assigned_source_signature=Copier._source_signature(old_items)
+        bot._exclusive_copy_sources=list(bot.traders)
+        bot._source_registry_checked_at=100;bot._active_copy_source_wallets={}
+        bot._source_registry_available=True;bot.error_logger=lambda _:None
+        bot.source_watch=SourceWatch()
+        bot.groups={'condition':[dict(sources=['Trader 1'],
+            source_wallets={'Trader 1':wallet(1)},source_sizes={'Trader 1':100})]}
+
+        self.assertTrue(Copier.refresh_assigned_traders(bot))
+        self.assertEqual(bot.traders,[('Updated Alpha',wallet(1)),('Updated Beta',wallet(2))])
+        self.assertEqual(bot.api.resolve.call_count,0)
+        position=bot.store.state['positions']['condition']
+        self.assertEqual(position['event_source'],'Updated Alpha')
+        self.assertEqual(position['sources'],['Updated Alpha','Updated Beta'])
+        self.assertEqual(position['source_wallets'],
+                         {'Updated Alpha':wallet(1),'Updated Beta':wallet(2)})
+        self.assertEqual(position['source_sizes'],{'Updated Alpha':100,'Updated Beta':50})
+        self.assertEqual((position['quantity'],position['cost']),(20,8))
+        self.assertEqual(bot.store.state['event_scales']['event']['source'],'Updated Alpha')
+        self.assertEqual(bot.store.state['recent_actions'][0]['copy_source'],'Updated Alpha')
+        self.assertEqual(bot.groups['condition'][0]['sources'],['Updated Alpha'])
+        self.assertEqual(bot.source_watch.renames,
+                         {'Trader 1':'Updated Alpha','Trader 2':'Updated Beta'})
+        # ActivityWatch uses this live wallet-to-name map when attributing the
+        # next confirmed trade notification; it does not cache the old label.
+        names=source_names_by_wallet(bot.traders)
+        self.assertEqual(names[wallet(1)],'Updated Alpha')
+        self.assertEqual(names[wallet(2)],'Updated Beta')
+
+    def test_source_name_update_uses_live_journal_reducer(self):
+        with tempfile.TemporaryDirectory() as root:
+            store=LiveStore(root,100)
+            store.state['positions']={'condition':dict(status='open',
+                condition='condition',
+                event_source='Old name',sources=['Old name'],
+                source_wallets={'Old name':wallet(1)},source_sizes={'Old name':30},
+                quantity=12,cost=5)}
+            prior_sequence=store.state['seq']
+            store.commit('LIVE_SOURCE_NAMES_UPDATED',dict(
+                renames={'Old name':'Current name'},walletNames={wallet(1):'Current name'}))
+            position=store.state['positions']['condition']
+            self.assertEqual(store.state['seq'],prior_sequence+1)
+            self.assertEqual(position['event_source'],'Current name')
+            self.assertEqual(position['sources'],['Current name'])
+            self.assertEqual(position['source_wallets'],{'Current name':wallet(1)})
+            self.assertEqual(position['source_sizes'],{'Current name':30})
+            self.assertEqual((position['quantity'],position['cost']),(12,5))
 
 
 if __name__=='__main__':

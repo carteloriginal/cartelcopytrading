@@ -4,7 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from .api import PublicAPI
 from .requests import LocalBudgetBusy
-from .copy import one_sided, rotation_reservations
+from .copy import one_sided, rotation_reservations, rename_source_labels
 
 
 def fetch_source(wallet, conditions):
@@ -23,6 +23,20 @@ class SourceWatch:
 
     def close(self, wait=False):
         self.pool.shutdown(wait=wait,cancel_futures=True)
+
+    def rename_sources(self, renames):
+        """Retag in-flight poll bookkeeping after a wallet's display name changes."""
+        if not renames:return
+        rename=lambda name:renames.get(name,name)
+        self.jobs={job:rename(name) for job,name in self.jobs.items()}
+        self.results={rename(name):(stamp,rename_source_labels(rows,renames,{}))
+                      for name,(stamp,rows) in self.results.items()}
+        self.failures={rename(name) for name in self.failures}
+        self.processed_owners={rename(name) for name in self.processed_owners}
+        expected=getattr(self,'expected_names',None)
+        if expected is not None:self.expected_names={rename(name) for name in expected}
+        self.observed={rename(name) if isinstance(name,str) else name:value
+                       for name,value in self.observed.items()}
 
     def service(self):
         bot=self.bot

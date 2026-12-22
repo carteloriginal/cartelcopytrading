@@ -27,7 +27,7 @@ from .terminal import Dashboard
 from .balance import update_live_balance
 from .copy import (Store, Copier, candidate, eligible_market, levels,
     fee_per_share, instance_lock, render, position_layout, one_sided,
-    annotate_buy_progress, buy_spread_ceiling, addition_needed, minimum_add_quantity, buy_minimum_met, minimum_sale_quantity, accepted_buy_excess, quantity_buy_plan, prune_runtime_log_archives, polymarket_market_url)
+    annotate_buy_progress, buy_spread_ceiling, addition_needed, minimum_add_quantity, buy_minimum_met, minimum_sale_quantity, accepted_buy_excess, quantity_buy_plan, prune_runtime_log_archives, polymarket_market_url, rename_source_labels)
 from .reconcile import (InventoryWait,record_inventory_wait,clear_inventory_wait,
                                   INVENTORY_DUST_THRESHOLD,sell_quantity)
 
@@ -554,7 +554,9 @@ class LiveStore(Store):
         if not kind.startswith('LIVE_'):
             return super().apply(e)
         if e['seq']!=s['seq']+1: raise ValueError('LIVE journal sequence gap')
-        if kind=='LIVE_SKIP_NOTICE':
+        if kind=='LIVE_SOURCE_NAMES_UPDATED':
+            rename_source_labels(s,p.get('renames') or {},p.get('walletNames') or {})
+        elif kind=='LIVE_SKIP_NOTICE':
             skip_ids=s.setdefault('skip_notification_ids',{})
             skip_ids[p['event']['eventId']]=e['at']
             if len(skip_ids)>10000:

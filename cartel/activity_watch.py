@@ -210,6 +210,12 @@ def fetch_combo_position(wallet,condition,position_id):
     finally:api.session.close()
 
 
+def source_names_by_wallet(traders):
+    """Resolve notification labels from current wallet assignments each poll."""
+    return {str(wallet).strip().lower():str(name)
+            for name,wallet in traders if str(wallet or '').strip() and str(name or '').strip()}
+
+
 def combo_market_filter_reason(combo,config,wallet):
     """Fail closed unless every combo leg has metadata and is enabled."""
     # Standalone deliberately has no per-topic filter: it copies the selected
@@ -849,7 +855,7 @@ class ActivityWatch:
                     f'COMBO execution unresolved {key} | {type(exc).__name__}')
 
     def _service(self):
-        bot=self.bot;now=time.time();names={w.lower():n for n,w in bot.traders}
+        bot=self.bot;now=time.time();names=source_names_by_wallet(bot.traders)
         owners={p.get('event_source') or n for p in bot.store.opened() for n in p.get('sources',[])}
         eligible={w:n for w,n in names.items() if n in owners or bot.source_entry_allowed(n)}
         for job,info in list(self.jobs.items()):
