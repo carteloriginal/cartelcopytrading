@@ -427,13 +427,27 @@ class ActivityWatch:
                         'рынок временно недоступен'})]
             notices=bot.store.state.setdefault('entry_wait_notices',{})
             for event in stale_unavailable:notices.pop(event,None)
-        for _,wallet in getattr(bot,'traders',[]):
+        for name,wallet in getattr(bot,'traders',[]):
             wallet=str(wallet).lower()
             old=cursors.get(wallet,{})
             record=dict(old)
             record.update(started=startup_from,cursor=now,history_cursor=now)
-            record['pending']={event:notice for event,notice in old.get('pending',{}).items()
-                if float((notice or {}).get('at') or 0)>=startup_from}
+            record['pending']={}
+            for event,notice in old.get('pending',{}).items():
+                if float((notice or {}).get('at') or 0)>=startup_from:
+                    record['pending'][event]=notice
+                    continue
+                # Recover outstanding exits for positions this bot still
+                # owns. Never replay old BUYs as new entries on startup.
+                owned_tokens={str(p.get('token') or '') for p in bot.store.opened()
+                    if p.get('event_key')==event and name in
+                    ([p['event_source']] if p.get('event_source') else p.get('sources',[]))}
+                sells={token:trade for token,trade in (notice.get('tokens') or {}).items()
+                    if str(token) in owned_tokens and isinstance(trade,dict)
+                    and str(trade.get('side') or '').upper()=='SELL'}
+                if sells:
+                    record['pending'][event]=dict(at=max(float(t.get('at') or 0) for t in sells.values()),
+                                                  buy=False,tokens=sells)
             record['combo_pending']={key:item for key,item in old.get('combo_pending',{}).items()
                 if float((item or {}).get('timestamp') or 0)>=startup_from}
             self.save(wallet,record)
@@ -1164,7 +1178,8 @@ class ActivityWatch:
             record=cursors[wallet]
             for event,notice in list(record.get('pending',{}).items()):
                 terminal_key=wallet.lower()+'|'+event
-                if terminal_key in bot.store.state.get('skipped_source_events',{}):
+                held=any(p.get('event_key')==event and name in ([p['event_source']] if p.get('event_source') else p.get('sources',[])) for p in bot.store.opened())
+                if not held and terminal_key in bot.store.state.get('skipped_source_events',{}):
                     # SignalWatch owns the terminal decision. Remove its
                     # activity proof too, so an old BUY cannot be audited and
                     # announced again while it remains inside the age window.
@@ -1173,7 +1188,6 @@ class ActivityWatch:
                     self.save(wallet,record)
                     cursors[wallet]=record
                     continue
-                held=any(p.get('event_key')==event and name in ([p['event_source']] if p.get('event_source') else p.get('sources',[])) for p in bot.store.opened())
                 submitted=any(not order.get('done') and order.get('side')=='BUY'
                     and order.get('row',{}).get('event_key')==event
                     and name in order.get('row',{}).get('sources',[])
@@ -1195,7 +1209,10 @@ class ActivityWatch:
             record=cursors[wallet]
             kwargs={}
             if kind=='snapshot':job=self.pool.submit(self.snapshot,wallet)
-            elif kind=='event_snapshot':job=self.pool.submit(self.audit_event,wallet,event,record['started'],**kwargs)
+            elif kind=='event_snapshot':
+                # An outstanding exit can predate this process. Only this
+                # event's reconciliation proof may use the older timestamp.
+                job=self.pool.submit(self.audit_event,wallet,event,min(record['started'],at-1),**kwargs)
             else:job=self.pool.submit(self.audit,wallet,event,record['started'],**kwargs)
             end=max(v['at'] for v in record['pending'].values()) if kind=='snapshot' else at
             self.jobs[job]=(kind,wallet,event,end)
