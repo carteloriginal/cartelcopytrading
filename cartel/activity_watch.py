@@ -79,6 +79,32 @@ def tracked_source_rows(bot,source):
     return rows
 
 
+def pending_sell_needs_reconciliation(bot, source, event, notice, rows):
+    """Keep a confirmed SELL pending until the managed lot reaches its target."""
+    from .copy import accepted_buy_excess
+    from .reconcile import managed_position_quantity, quantity_delta
+    sells={str(token) for token,trade in (notice.get('tokens') or {}).items()
+           if isinstance(trade,dict) and str(trade.get('side') or '').upper()=='SELL'}
+    if not sells:return False
+    for pos in bot.store.opened():
+        owners=[pos['event_source']] if pos.get('event_source') else pos.get('sources',[])
+        token=str(pos.get('token') or '')
+        if pos.get('event_key')!=event or source not in owners or token not in sells:continue
+        scale=bot.store.state.get('event_scales',{}).get(event,{})
+        ratio=scale.get('factor') if scale.get('source')==source else pos.get('copy_ratio')
+        try:
+            ratio=float(ratio)
+            if not math.isfinite(ratio) or ratio<=0:return True
+            remaining=sum(float(row.get('size') or 0) for row in rows
+                if str(row.get('asset') or '')==token and
+                str(row.get('conditionId') or '').split('|',1)[0]==str(pos['condition']).split('|',1)[0])
+            target=ratio*max(0.,remaining)
+            if quantity_delta(target,managed_position_quantity(pos),
+                              accepted_buy_excess(bot.store.state,pos)).sell>0:return True
+        except (TypeError,ValueError,OverflowError):return True
+    return False
+
+
 def mark_notice_buys(rows,notice):
     """Tag only the tokens with a confirmed BUY in this activity notice."""
     buys={str(token):trade for token,trade in (notice.get('tokens') or {}).items()
@@ -279,11 +305,11 @@ def _audit_event_activity(wallet,event,started,*,require_fresh_buy):
                       and started<=float(r['timestamp'])<=at]
         fresh_buys=[r for r in fresh_trades if r.get('side')=='BUY']
         if not fresh_trades or (require_fresh_buy and not fresh_buys):return at,None,[]
-        # Keep the entry proof aligned with the latest source BUY. Using the
-        # first-ever BUY made later fresh purchases look stale and left a
-        # timed-out cash entry permanently blocked.
-        proof_at=(max(float(r['timestamp']) for r in fresh_buys) if fresh_buys
-                  else max(float(r['timestamp']) for r in fresh_trades))
+        # Entry proofs require a BUY. A reconciliation proof must also cover
+        # later SELLs, even when the event contains an earlier BUY. Using the
+        # BUY timestamp here made a confirmed exit wait forever.
+        proof_at=max(float(r['timestamp']) for r in
+                     (fresh_buys if require_fresh_buy else fresh_trades))
         fresh_buy_keys={(str(r.get('condition_id') or r.get('conditionId') or ''),
                          str(r.get('token_id') or r.get('asset') or ''))
                         for r in fresh_buys}
@@ -912,6 +938,17 @@ class ActivityWatch:
                            if p.get('event_key')==event and
                            names[wallet] in ([p['event_source']] if p.get('event_source') else p.get('sources',[]))}
                     has_buy_activity,confirmed_sell_tokens=activity_copy_authority(notice)
+                    if owned and has_buy_activity and confirmed_sell_tokens:
+                        # A BUY on one leg must not suppress a confirmed SELL
+                        # on another leg of the same event.
+                        sell_conditions={p['condition'] for p in bot.store.opened()
+                            if p['condition'] in owned and str(p.get('token') or '') in confirmed_sell_tokens}
+                        if sell_conditions:
+                            bot._confirmed_activity_tokens=confirmed_sell_tokens
+                            try:
+                                bot._follow_sources([(names[wallet],rows)],{},counts,errors,
+                                    only_conditions=sell_conditions,snapshot_at=at,event_keys=event_keys)
+                            finally:bot._confirmed_activity_tokens=set()
                     if owned and not has_buy_activity:
                         # This is an event-scoped read, not a complete owner
                         # snapshot. After a BUY, a lagging/empty result must
@@ -1022,7 +1059,12 @@ class ActivityWatch:
                             observed_tokens={str(p.get('token') or '')
                                 for p in tracked_source_rows(bot,names[wallet])}
                             if pending_buy_tokens(value)&observed_tokens:continue
-                            if key==event:pending.pop(key)
+                            if key==event:
+                                # Keep retrying after a blocked or partial exit
+                                # until the managed lot reaches its target.
+                                if pending_sell_needs_reconciliation(
+                                        bot,names[wallet],event,value,rows):continue
+                                pending.pop(key)
                         elif (key==event and
                               not (pending_buy_tokens(value)&{
                                   str(p.get('token') or '')

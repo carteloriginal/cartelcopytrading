@@ -1966,7 +1966,8 @@ class Copier:
                 sources=[direct['source']]
             if scale:sources=[scale['source']]
             if scale and snapshot_at is not None and snapshot_at<scale.get('budget_snapshot_at',0):continue
-            if not direct and self.event_busy(cid):continue
+            confirmed_sell=pos['token'] in getattr(self,'_confirmed_activity_tokens',set())
+            if not direct and self.event_busy(cid,existing_add=confirmed_sell):continue
             if only_conditions is not None and cid not in only_conditions:continue
             if snapshot_at is not None and snapshot_at<pos.get('source_check_at',0):continue
             if not sources or any(name not in by_name for name in sources):
@@ -2067,10 +2068,18 @@ class Copier:
                             requested=f'{qty:.2f}',remaining=f'{rest:.2f}')
                         continue
                     prior_orders=set(self.store.state.get('live_orders',{}))
+                    if scale:
+                        # Basket baselines are keyed by market condition.
+                        # Looking them up by trader name raises KeyError before
+                        # a partial SELL can be submitted.
+                        baseline_key=next((key for key in (cid,cid.split('|',1)[0])
+                                           if key in baseline),None)
+                        increased=bool(baseline_key and remaining.get(scale['source'],0)>=baseline[baseline_key])
+                    else:increased=False
                     self.execute('PARTIAL_SELL',dict(condition=cid,quantity=qty,
                         proceeds=proceeds,sale_fees=max(0.,gross-proceeds),
-                        reason=('event budget rebalance' if scale and scale.get('budget_policy') and
-                                all(remaining[n]>=baseline[n] for n in sources) else 'source partial exit'),
+                        reason=('event budget rebalance' if scale and scale.get('budget_policy')
+                                and increased else 'source partial exit'),
                         rebalance=True,source_target=wanted,
                         source_name=direct.get('source') if direct else None,
                         source_remaining=direct.get('remaining') if direct else None,
@@ -3009,7 +3018,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.78',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.79',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''

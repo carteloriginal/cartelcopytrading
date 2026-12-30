@@ -117,6 +117,7 @@ class TelemetryPublisher:
             "exchange portfolio value is unavailable or stale":"portfolio_unavailable_or_stale",
             "exchange returned a position without stable identifiers":"position_missing_identifiers",
             "exchange returned an unpriced open position":"position_unpriced",
+            "tracked open position is missing local identifiers or prices":"position_missing_identifiers_or_prices",
         }
         if isinstance(error,str):
             kind,connection=TelemetryPublisher._connection_kind(error)
@@ -187,11 +188,13 @@ class TelemetryPublisher:
             token_id=str(local.get("token") or "").strip()
             tokens=self._number(local.get("quantity"))
             average=self._number(local.get("avg_price"))
-            mark=self._local_mark(local,None)
+            mark=self._local_mark(local,self._number(local.get("last_quote_bid")))
             if tokens is None or tokens<=1e-8:continue
             market_id=str(local.get("condition") or "").split("|",1)[0].strip()
             if not token_id or not market_id or average is None or mark is None:
-                raise ValueError("tracked open position is missing local identifiers or prices")
+                if not token_id or not market_id or average is None:
+                    raise ValueError("tracked open position is missing local identifiers or prices")
+                raise ValueError("exchange returned an unpriced open position")
             metadata={"marketId":market_id,
                 "market":str(local.get("market") or local.get("title") or ""),
                 "marketUrl":str(local.get("market_url") or ""),

@@ -5,6 +5,7 @@ not an extra target to buy and not permission to retain a fully exited leg.
 """
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
+import logging
 import math
 import time
 
@@ -30,9 +31,18 @@ def record_inventory_wait(store, event_key, condition, wait):
     state=store.state
     waits=state.setdefault('inventory_waits',{})
     previous=waits.get(condition,{})
+    now=time.time()
+    changed=(previous.get('expected')!=wait.expected or previous.get('actual')!=wait.actual
+             or previous.get('operation')!=wait.operation)
+    logged_at=previous.get('logged_at',0.)
+    if changed or now-logged_at>=60:
+        logging.getLogger('cartel.live').info(
+            'INVENTORY WAIT | %s | operation=%s expected=%.6f actual=%.6f',
+            condition,wait.operation,wait.expected,wait.actual)
+        logged_at=now
     waits[condition]=dict(event_key=event_key,token=wait.token,expected=wait.expected,
         actual=wait.actual,operation=wait.operation,first_seen=previous.get('first_seen',time.time()),
-        checked_at=time.time(),reason='inventory_wait')
+        checked_at=now,logged_at=logged_at,reason='inventory_wait')
     intent=state.get('event_intents',{}).get(condition)
     if intent:intent['reason']='inventory_wait'
     store.save()
