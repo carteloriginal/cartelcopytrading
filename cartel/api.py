@@ -329,15 +329,26 @@ class PublicAPI:
     def market_fresh(self, condition):
         return self.market(condition, fresh=True)
 
-    def market(self, condition, fresh=False):
+    def market_identity(self, condition, fresh=False):
+        """Fetch protocol identifiers without depending on category metadata."""
         def fetch():
             rows = self.get(GAMMA, '/markets', condition_ids=condition)
             matches = [m for m in rows if m.get('conditionId', '').lower() == condition.lower()]
             if not matches:
+                # Gamma may omit closed markets by default. Their protocol
+                # identity is still needed to reconcile existing positions.
+                rows = self.get(GAMMA, '/markets', condition_ids=condition, closed='true')
+                matches = [m for m in rows if m.get('conditionId', '').lower() == condition.lower()]
+            if not matches:
                 raise MarketUnavailable('Market not found: '+condition)
             if len(matches) != 1:
                 raise ValueError('Market not uniquely found: ' + condition)
-            m = dict(matches[0])
+            return dict(matches[0])
+        return fetch() if fresh else self.cached(('market_identity', condition), 120, fetch)
+
+    def market(self, condition, fresh=False):
+        def fetch():
+            m = dict(self.market_identity(condition, fresh=fresh))
             tags = self.get(GAMMA, f"/markets/{m['id']}/tags")
             if not isinstance(tags, list) or not tags:
                 raise ValueError('Market category unavailable; cannot exclude crypto')

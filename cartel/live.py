@@ -32,6 +32,7 @@ from .reconcile import (InventoryWait,record_inventory_wait,clear_inventory_wait
                                   INVENTORY_DUST_THRESHOLD,sell_quantity)
 
 MARKET_FALLBACK_MAX_WAIT_SECONDS=120
+PROTOCOL_V2_EXCHANGE='0xe3333700cA9d93003F00f0F71f8515005F6c00Aa'
 
 
 def protocol_v2_position_id(market, token):
@@ -45,8 +46,11 @@ def protocol_v2_position_id(market, token):
     if isinstance(position_ids,str):position_ids=json.loads(position_ids)
     if not isinstance(token_ids,list) or not isinstance(position_ids,list) or len(token_ids)!=len(position_ids):
         raise ValueError('Protocol V2 market is missing aligned position IDs')
-    try:index=[str(value) for value in token_ids].index(str(token))
-    except ValueError as exc:raise ValueError('Token is not part of Protocol V2 market metadata') from exc
+    ids=[str(value) for value in token_ids]
+    positions=[str(value) for value in position_ids]
+    if str(token) in ids:index=ids.index(str(token))
+    elif str(token) in positions:index=positions.index(str(token))
+    else:raise ValueError('Token is not part of Protocol V2 market metadata')
     position_id=str(position_ids[index]).strip()
     if not position_id or not position_id.isdecimal():
         raise ValueError('Protocol V2 market has an invalid position ID')
@@ -219,33 +223,50 @@ class Gateway:
         self.client=self.gateway._build_client()
         self.wallet=str(self.client.builder.funder).lower()
         if not self.wallet.startswith('0x'): raise ValueError('Missing trading wallet')
+        self.market_lookup=None
 
-    def balance(self, token=None):
+    def conditional_asset(self,token,condition=None):
+        """Select the balance ledger using the market's protocol version."""
+        if condition:
+            if not self.market_lookup:raise ValueError('Market identity lookup is required for inventory')
+            market=self.market_lookup(str(condition).split('|',1)[0])
+            position_id=protocol_v2_position_id(market,token)
+            if position_id:return 'CONDITIONAL-V2',position_id
+        return 'CONDITIONAL',str(token)
+
+    def balance(self, token=None, condition=None):
         from py_clob_client_v2.clob_types import BalanceAllowanceParams, AssetType
+        asset_type,asset_id=self.conditional_asset(token,condition) if token else (AssetType.COLLATERAL,None)
         p=self.client.get_balance_allowance(BalanceAllowanceParams(
-            asset_type=AssetType.CONDITIONAL if token else AssetType.COLLATERAL,token_id=token))
+            asset_type=asset_type,token_id=asset_id))
         if not isinstance(p,dict):
             raise ValueError(f'Invalid CLOB balance response: expected object, got {type(p).__name__}')
         balance=number(p['balance'])/1e6
         if token is None:self.collateral_balance=balance
         allowances=p.get('allowances')
         if isinstance(allowances,dict):
-            allowed=max((number(v)/1e6 for v in allowances.values()),default=0.)
+            if asset_type=='CONDITIONAL-V2':
+                # An approval for a different exchange cannot authorize a V2 sell.
+                allowed=number(next((v for k,v in allowances.items()
+                    if str(k).lower()==PROTOCOL_V2_EXCHANGE.lower()),0))/1e6
+            else:allowed=max((number(v)/1e6 for v in allowances.values()),default=0.)
         else: allowed=number(p.get('allowance',0))/1e6
         if token is None:self.collateral_allowance=allowed
         return min(balance,allowed)
 
-    def refresh_token(self,token):
+    def refresh_token(self,token,condition=None):
         from py_clob_client_v2.clob_types import BalanceAllowanceParams, AssetType
-        self.client.update_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.CONDITIONAL,token_id=token))
+        asset_type,asset_id=self.conditional_asset(token,condition)
+        self.client.update_balance_allowance(BalanceAllowanceParams(asset_type=asset_type,token_id=asset_id))
 
     def refresh_collateral(self):
         from py_clob_client_v2.clob_types import BalanceAllowanceParams, AssetType
         self.client.update_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
 
-    def inventory(self,token):
-        from py_clob_client_v2.clob_types import BalanceAllowanceParams, AssetType
-        p=self.client.get_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.CONDITIONAL,token_id=token))
+    def inventory(self,token,condition=None):
+        from py_clob_client_v2.clob_types import BalanceAllowanceParams
+        asset_type,asset_id=self.conditional_asset(token,condition)
+        p=self.client.get_balance_allowance(BalanceAllowanceParams(asset_type=asset_type,token_id=asset_id))
         return number(p['balance'])/1e6
 
     def open_orders(self):
@@ -1103,6 +1124,7 @@ class LiveCopier(Copier):
         self._trade_gate=threading.RLock();self._control_paused=False
         self._control_cycle_lock=threading.RLock()
         self.gateway=gateway;self.busy=True;self.last_tick=0;self.execution_errors=self.new_errors()
+        self.gateway.market_lookup=getattr(api,'market_identity',api.market)
         self.groups={};self.groups_at=0;self.account_ok=False;self.foreign_tokens=set();self.foreign_reserve=0.
         self.foreign_buy_order_count=0
         if store.state.get('live_wallet') not in (None,gateway.wallet):
@@ -1136,11 +1158,11 @@ class LiveCopier(Copier):
         return [o for o in self.store.state.get('live_orders',{}).values()
                 if not o.get('done') and (cid is None or o['condition']==cid)]
 
-    def current_inventory(self,token,*,allowance=False):
+    def current_inventory(self,token,condition=None,*,allowance=False):
         """Refresh the exchange balance before using it as the tracked quantity."""
         if hasattr(self.gateway,'refresh_token'):
-            self.gateway.refresh_token(token)
-        return self.gateway.balance(token) if allowance else self.gateway.inventory(token)
+            self.gateway.refresh_token(token,condition)
+        return self.gateway.balance(token,condition) if allowance else self.gateway.inventory(token,condition)
 
     def sync_position_inventory(self,pos,actual,reason):
         """Reconcile balances without treating one zero read as a confirmed exit."""
@@ -1442,9 +1464,9 @@ class LiveCopier(Copier):
             if pos.get('event_key')!=key:continue
             if self.active(pos['condition']) or pos['condition'] in self.pending():
                 defer('event_awaiting_execution');return
-            inventory=self.gateway.inventory(pos['token'])
+            inventory=self.gateway.inventory(pos['token'],pos['condition'])
             if abs(inventory-pos['quantity'])>1e-8:
-                inventory=self.current_inventory(pos['token'])
+                inventory=self.current_inventory(pos['token'],pos['condition'])
                 if not self.sync_position_inventory(pos,inventory,'BUY basket'):return
         self.account()
         rotating=next((r['condition'] for r in rows if r.get('rotation')),None)
@@ -1482,11 +1504,11 @@ class LiveCopier(Copier):
                 defer('event_awaiting_execution');return
             if token in self.foreign_tokens:
                 defer('event_external_order');return
-            inventory=self.gateway.inventory(token)
+            inventory=self.gateway.inventory(token,cid)
             carried=0.
             if pos and pos.get('status')=='open' and pos.get('token')==token:
                 if abs(inventory-pos['quantity'])>1e-8:
-                    inventory=self.current_inventory(token)
+                    inventory=self.current_inventory(token,cid)
                     if not self.sync_position_inventory(pos,inventory,'BUY basket'):return
                 expected=pos['quantity']
             elif (not expected and pos and pos.get('status')=='sold' and pos.get('token')==token
@@ -1814,7 +1836,7 @@ class LiveCopier(Copier):
             if getattr(self,'merger',None) and self.merger.busy(cid):continue
             if (0<=pos['quantity']<.010001 and 'partial_pnl' in pos
                 and not self.active(cid) and cid not in self.pending()
-                and self.gateway.inventory(pos['token'])<.010001):
+                and self.gateway.inventory(pos['token'],cid)<.010001):
                 self.store.commit('LIVE_DUST_CLOSE',dict(condition=cid))
         positions=self.store.opened()
         if not positions:return
@@ -1894,7 +1916,7 @@ class LiveCopier(Copier):
                 self.store.commit('LIVE_MANUAL_SELL',fill)
             pos=self.store.state['positions'].get(cid)
             if pos and pos.get('status')=='open':
-                actual=self.current_inventory(pos['token'])
+                actual=self.current_inventory(pos['token'],cid)
                 if not self.sync_position_inventory(pos,actual,'manual sale'):continue
 
     def close_manual_events(self):
@@ -2250,7 +2272,7 @@ class LiveCopier(Copier):
             if not missing_closed:return False
         pos=self.store.state['positions'].get(o['condition'],{})
         expected=pos.get('quantity',0) if pos.get('status') in ('open','settled') and pos.get('token')==o['token'] else 0.
-        inventory=self.gateway.inventory(o['token'])
+        inventory=self.gateway.inventory(o['token'],o['condition'])
         redeemed=self.store.state.get('redemptions',{}).get(o['condition'],{}).get('status')=='done'
         if redeemed:
             # A zero post-redeem balance cannot prove an ambiguous BUY never
@@ -2510,9 +2532,9 @@ class LiveCopier(Copier):
                 telemetry=getattr(self,'telemetry',None)
                 if telemetry:telemetry.publish(snapshot_error='Exchange account snapshot failed: '+str(exc)[:180])
             if not self.account_ok:return
-            actual=self.gateway.inventory(pos['token'])
+            actual=self.gateway.inventory(pos['token'],cid)
             if abs(actual-pos['quantity'])>1e-8:
-                actual=self.current_inventory(pos['token'])
+                actual=self.current_inventory(pos['token'],cid)
                 if not self.sync_position_inventory(pos,actual,'BUY ADD'):return
                 pos=self.store.state['positions'][cid]
             book=self.api.book(pos['token']);asks=levels(book,'asks')
@@ -2560,7 +2582,7 @@ class LiveCopier(Copier):
         if kind=='PENDING':
             if cid in self.pending():return
             if not self.account_ok:return
-            if data['token'] in self.foreign_tokens or self.gateway.inventory(data['token'])>.05:
+            if data['token'] in self.foreign_tokens or self.gateway.inventory(data['token'],cid)>.05:
                 raise ValueError('Token already held outside this strategy; entry skipped')
             p=dict(data,total_budget=data['budget'],spent=0.)
             self.store.commit('PENDING',p)
@@ -2568,7 +2590,7 @@ class LiveCopier(Copier):
         elif kind=='BUY':
             p=dict(condition=cid,token=data['token'],row=data,sources=data['sources'],budget=data.get('entry_budget',0.),
                    total_budget=data.get('entry_budget',0.),spent=0.,created_at=time.time(),deadline=time.time())
-            if data['token'] in self.foreign_tokens or self.gateway.inventory(data['token'])>.05:
+            if data['token'] in self.foreign_tokens or self.gateway.inventory(data['token'],cid)>.05:
                 raise ValueError('Token already held outside this strategy; entry skipped')
             self.store.commit('PENDING',p);self.place_buy(p,maker=False)
         elif kind=='CANCEL_PENDING':
@@ -2579,7 +2601,7 @@ class LiveCopier(Copier):
                 self.cancel(cid);return
             if cid in self.pending():self.store.commit('CANCEL_PENDING',dict(condition=cid))
             pos=self.store.state['positions'][cid]
-            actual=self.current_inventory(pos['token'])
+            actual=self.current_inventory(pos['token'],cid)
             if not self.sync_position_inventory(pos,actual,'SELL'):return
             pos=self.store.state['positions'][cid]
             if pos.get('status')!='open':return
@@ -2608,10 +2630,10 @@ class LiveCopier(Copier):
             desired=min(desired,managed)
             qty=down(min(desired,managed),.01)
             clear_inventory_wait(self.store,cid)
-            available=self.gateway.balance(pos['token'])
+            available=self.gateway.balance(pos['token'],cid)
             if available+1e-6<qty and hasattr(self.gateway,'refresh_token'):
-                self.gateway.refresh_token(pos['token'])
-                available=self.gateway.balance(pos['token'])
+                self.gateway.refresh_token(pos['token'],cid)
+                available=self.gateway.balance(pos['token'],cid)
             payout=self.api.settlement(cid,pos['token'])
             if payout is not None:
                 self.execute('SETTLE',dict(condition=cid,payout=payout));return
@@ -2743,9 +2765,9 @@ class LiveCopier(Copier):
         row=p['row']
         pos=self.store.state['positions'].get(p['condition'])
         expected=pos['quantity'] if pos and pos['status']=='open' and pos['token']==p['token'] else 0.
-        actual=self.gateway.inventory(p['token'])
+        actual=self.gateway.inventory(p['token'],p['condition'])
         if pos and pos.get('status')=='open' and pos.get('token')==p['token'] and abs(actual-expected)>1e-8:
-            actual=self.current_inventory(p['token'])
+            actual=self.current_inventory(p['token'],p['condition'])
             if not self.sync_position_inventory(pos,actual,'BUY'):return
             expected=pos['quantity']
         elif abs(actual-expected)>1e-8:
