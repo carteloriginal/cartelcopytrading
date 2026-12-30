@@ -2853,6 +2853,11 @@ class LiveCopier(Copier):
                 if time.time()-old.get('checked_at',0)>60:rows.remove(old)
 
     def tick(self,force=False):
+        if self._control_paused and getattr(self,'activity_watch',None):
+            # Keep the read-only dashboard history current while STOP blocks
+            # trading. Otherwise the initial background result is never
+            # collected and the dashboard stays at loading indefinitely.
+            self.activity_watch.update_last_market(time.time())
         if self.busy or (not force and time.time()-self.last_tick<5):return
         self.busy=True;self.last_tick=time.time()
         try:

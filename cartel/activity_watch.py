@@ -374,6 +374,7 @@ class ActivityWatch:
         self.combo_executor=ComboRFQExecutor()
         self.combo_jobs={};self.combo_due={};self.combo_last_snapshot=0.
         self.display_pool=None;self.display_job=None;self.display_due=0.
+        self.display_key=None;self.display_job_key=None
         # A persisted cursor's `started` value belongs to an older process.
         # Reusing it on restart replays arbitrarily old source history as if
         # it were a new entry. Keep only the short overlap needed to catch
@@ -427,24 +428,33 @@ class ActivityWatch:
     def update_last_market(self,now):
         assigned=self.bot.c.get('assigned_trader',{})
         if not assigned:return
+        key=(assigned['wallet'],tuple(sorted(assigned.get('categories',[]))))
+        if self.display_key!=key:
+            self.display_key=key;self.display_due=0.
+            self.bot.store.state['single_last_market_status']=dict(wallet=key[0],status='loading')
         if self.display_job and self.display_job.done():
-            delay=60
-            try:
-                record=self.display_job.result()
-                self.bot.store.commit('SINGLE_LAST_MARKET',record)
-                self.bot.store.state['single_last_market_status']=dict(wallet=assigned['wallet'],status='ready')
-            except Exception as exc:
-                from .requests import LocalBudgetBusy
-                self.bot.store.state['single_last_market_status']=dict(
-                    wallet=assigned['wallet'],status='budget' if isinstance(exc,LocalBudgetBusy) else 'error')
-                delay=10
-                getattr(self.bot,'error_logger',lambda _:None)('Last market display: '+str(exc)[:150])
-            self.display_job=None;self.display_due=now+delay
+            if self.display_job_key==key:
+                delay=60
+                try:
+                    record=self.display_job.result()
+                    self.bot.store.commit('SINGLE_LAST_MARKET',record)
+                    self.bot.store.state['single_last_market_status']=dict(wallet=key[0],status='ready')
+                except Exception as exc:
+                    from .requests import LocalBudgetBusy
+                    self.bot.store.state['single_last_market_status']=dict(
+                        wallet=key[0],status='budget' if isinstance(exc,LocalBudgetBusy) else 'error')
+                    delay=10
+                    getattr(self.bot,'error_logger',lambda _:None)('Last market display: '+str(exc)[:150])
+                self.display_due=now+delay
+            # A result for a previous assignment must never be displayed as
+            # the new wallet's history.
+            self.display_job=None;self.display_job_key=None
         if self.display_job or now<self.display_due:return
         if not self.display_pool:
             self.display_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='last-market-display')
         from .last_market import fetch_last_market
         self.bot.store.state['single_last_market_status']=dict(wallet=assigned['wallet'],status='loading')
+        self.display_job_key=key
         self.display_job=self.display_pool.submit(fetch_last_market,assigned['wallet'],
                                                   self.bot.store.state.get('single_last_market'),assigned.get('categories',[]))
 

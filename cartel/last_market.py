@@ -63,6 +63,22 @@ def fetch_last_market(wallet, previous=None, categories=None):
                 raise ValueError('Activity wallet mismatch')
             for latest in sorted(trades,key=lambda r:float(r['timestamp']),reverse=True):
                 if latest.get('side') not in (None,'BUY'):continue
+                if not scope:
+                    # The activity feed already identifies the latest BUY.
+                    # Displaying its time needs no Gamma lookup or market-wide
+                    # history walk, which can leave this background job waiting
+                    # on unrelated metadata requests.
+                    condition=str(latest.get('condition_id') or latest.get('conditionId') or '')
+                    event=latest.get('event_slug') or latest.get('eventSlug') or condition
+                    market=latest.get('slug') or condition or event
+                    if not market:continue
+                    opened_at=float(latest['timestamp'])
+                    if (previous and previous.get('wallet')==wallet
+                        and previous.get('categories',[])==scope and previous.get('opened_at') is not None
+                        and float(previous['opened_at'])>opened_at):
+                        return previous
+                    return dict(wallet=wallet,event=event,market=market,opened_at=opened_at,
+                                categories=scope,time_basis='activity')
                 if latest.get('is_combo') is True or latest.get('isCombo') is True:
                     # Combo activity is a real source BUY, but Data API leaves
                     # both slug fields empty and Gamma does not index the
@@ -175,16 +191,9 @@ def empty_positions_message(state, config, now):
             if status.get('wallet')!=assigned.get('wallet'):return '  Last market opening time: loading...'
             return {'budget':'  Last market opening time: waiting for request budget.',
                     'loading':'  Last market opening time: loading...',
+                    'ready':'  No previous market purchase found.',
                     'error':'  Last market opening time: retrying after request error.'}.get(
                         status.get('status'),'  Last market opening time unavailable.')
-        if opened is None:
-            statuses=state.get('source_last_market_status',{})
-            current=[statuses.get(wallet,{}).get('status') for wallet in traders]
-            if 'budget' in current:return '  Last market opening time: waiting for request budget.'
-            if 'loading' in current or not current or any(value is None for value in current):
-                return '  Last market opening time: loading...'
-            if 'error' in current:return '  Last market opening time: retrying after request error.'
-            return '  Last market opening time unavailable.'
     else:
         return ' Waiting for positions matching the filters.'
     hours=max(0,int((now-opened)//3600))
