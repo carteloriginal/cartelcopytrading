@@ -1043,6 +1043,13 @@ class Store:
         return [p for p in self.state['positions'].values() if p['status'] == 'open']
 
 
+def position_paid_fees(position):
+    """Recorded entry and exit fees, including partial sales."""
+    entry=position.get('entry_fees_total',position.get('fees',0)) or 0
+    return max(0.,number(entry)+number(position.get('sale_fees') or 0)
+               +number(position.get('partial_sale_fees') or 0))
+
+
 @contextmanager
 def instance_lock(root):
     root=Path(root).resolve()

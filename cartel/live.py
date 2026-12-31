@@ -27,7 +27,7 @@ from .terminal import Dashboard
 from .balance import update_live_balance
 from .copy import (Store, Copier, candidate, eligible_market, levels,
     fee_per_share, instance_lock, render, position_layout, one_sided,
-    annotate_buy_progress, buy_spread_ceiling, addition_needed, minimum_add_quantity, buy_minimum_met, minimum_sale_quantity, accepted_buy_excess, quantity_buy_plan, prune_runtime_log_archives, polymarket_market_url, rename_source_labels)
+    annotate_buy_progress, buy_spread_ceiling, addition_needed, minimum_add_quantity, buy_minimum_met, minimum_sale_quantity, accepted_buy_excess, quantity_buy_plan, prune_runtime_log_archives, polymarket_market_url, rename_source_labels, position_paid_fees)
 from .reconcile import (InventoryWait,record_inventory_wait,clear_inventory_wait,
                                   INVENTORY_DUST_THRESHOLD,sell_quantity)
 
@@ -681,7 +681,7 @@ class LiveStore(Store):
                     eventAt=int(e['at']),type='CLOSE',executionStatus='settled',
                     **self._market_metadata(pos,pos['condition'],pos['token']),
                     tokens=settled_quantity,price=payout/settled_quantity if settled_quantity else 0.0,
-                    amount=payout,fee=0.0,realizedPnl=gain,closedAt=int(e['at']),combo=True,
+                    amount=payout,fee=0.0,marketFees=position_paid_fees(pos),realizedPnl=gain,closedAt=int(e['at']),combo=True,
                     result='WIN' if gain>0 else 'LOSS'))
         elif kind=='LIVE_PORTFOLIO':
             s['account_portfolio_value']=p['value'];s['account_portfolio_checked_at']=e['at']
@@ -783,7 +783,7 @@ class LiveStore(Store):
                 eventAt=int(e['at']),type='CLOSE',executionStatus='settled',
                 **self._market_metadata(pos,p['condition'],p['token']),
                 tokens=number(pos.get('quantity',0)),price=0.0,amount=number(pos.get('proceeds',0)),
-                fee=0.0,realizedPnl=number(p['total_pnl']),closedAt=int(e['at']),
+                fee=0.0,marketFees=position_paid_fees(pos),realizedPnl=number(p['total_pnl']),closedAt=int(e['at']),
                 result='WIN' if number(p['total_pnl'])>0 else 'LOSS'))
         elif kind=='LIVE_MANUAL_SELL':
             if p['key'] not in s.get('manual_sale_keys',[]):
@@ -1068,7 +1068,7 @@ class LiveStore(Store):
                 eventAt=int(e['at']),type='CLOSE',executionStatus='settled',
                 **self._market_metadata(pos,p['condition'],pos.get('token','')),
                 tokens=number(pos.get('initial_quantity',pos.get('quantity',0))),
-                price=1.0 if p['payout'] else 0.0,amount=number(p['payout']),fee=0.0,
+                price=1.0 if p['payout'] else 0.0,amount=number(p['payout']),fee=0.0,marketFees=position_paid_fees(pos),
                 realizedPnl=number(pos.get('pnl',0)),closedAt=int(e['at']),
                 result='WIN' if number(pos.get('pnl',0))>0 else 'LOSS'))
         else: raise ValueError('Unknown live journal event '+kind)
