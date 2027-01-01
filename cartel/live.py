@@ -434,7 +434,7 @@ class LiveStore(Store):
             self.telemetry_due=True
 
     def record_skipped_buy(self, event_key, row, reason_code, reason, *,
-                           available_cash=None, required_cash=None):
+                           available_cash=None, required_cash=None, is_add=None):
         """Journal a copy-entry refusal for the licensed Telegram pipeline."""
         if getattr(self,'display_config',{}).get('_standalone_mode'):
             return
@@ -443,6 +443,14 @@ class LiveStore(Store):
                       row.get('condition_id') or event_key).split('|',1)[0]
         token=str(row.get('token') or row.get('asset') or row.get('tokenId') or '')
         if not condition or not token:return
+        if is_add is None:
+            # Match the outcome token as well as the market. The opposite
+            # outcome in the same market is a separate position.
+            is_add=any(str(key).split('|',1)[0]==condition
+                       and pos.get('status')=='open'
+                       and str(pos.get('token') or '')==token
+                       and number(pos.get('quantity',0))>1e-8
+                       for key,pos in self.state.get('positions',{}).items())
         import hashlib
         code=str(reason_code or 'event_deferred')
         code_aliases={'empty_book':'event_empty_book',
@@ -451,8 +459,14 @@ class LiveStore(Store):
                       'insufficient_balance':'event_balance',
                       'entry_deferred':'event_deferred'}
         code=code_aliases.get(code,code)
-        identity=hashlib.sha256(
-            f"skipped-buy|{condition}|{token}|{code}".encode()).hexdigest()
+        # A new source size represents a new add attempt. Rechecks of the
+        # same source size must keep the same ID to avoid repeated notices.
+        source_sizes=row.get('source_add_sizes') if is_add else None
+        source_signature=(json.dumps(source_sizes,sort_keys=True,separators=(',',':'))
+                          if isinstance(source_sizes,dict) and source_sizes else '')
+        identity_text=f"{'skipped-add' if is_add else 'skipped-buy'}|{condition}|{token}|{code}"
+        if source_signature:identity_text+='|'+source_signature
+        identity=hashlib.sha256(identity_text.encode()).hexdigest()
         if identity in self.state.get('skip_notification_ids',{}):return
         token_amount=next((row.get(key) for key in ('target_quantity','quantity','size')
                            if row.get(key) is not None),0)
@@ -483,7 +497,8 @@ class LiveStore(Store):
             marketId=condition,tokenId=token,market=str(row.get('title') or row.get('market') or '')[:500],
             marketUrl=str(row.get('marketUrl') or ''),outcome=str(row.get('outcome') or ''),
             tokens=max(0.,number(token_amount)),amount=max(0.,number(required_cash or 0)),fee=0.,
-            reasonCode=code[:80],reason=str(reason)[:600],eventKey=str(event_key)[:240])
+            reasonCode=code[:80],reason=str(reason)[:600],eventKey=str(event_key)[:240],
+            isAdd=bool(is_add))
         # SKIPPED_BUY is not a fill, but the metrics endpoint requires a
         # numeric price. Use the source trader's observed entry price when the
         # candidate itself has no executable quote.
@@ -2574,7 +2589,9 @@ class LiveCopier(Copier):
             required=qty*(price+fee_per_share(min(price,.5),pos['rate'],pos['exponent']))+.01
             available=self.available_cash()
             if available+1e-8<required:
-                self.cash_wait(cid,available,required,pos.get('copy_ratio'), 'single-position add deferred')
+                self.cash_wait(cid,available,required,pos.get('copy_ratio'), 'single-position add deferred',
+                               row=dict(row,token=pos['token'],source_entry_price=price,target_quantity=qty,
+                                        source_add_sizes=data['source_add_sizes']),is_add=True)
                 return
             self.submit(cid,pos['token'],'BUY',price,qty,False,row,exact_quantity=qty>=float(book.get('min_order_size',5)),source_add_sizes=data['source_add_sizes'])
             return
@@ -2715,17 +2732,18 @@ class LiveCopier(Copier):
             cashRetryAt=time.time()))
         return False
 
-    def cash_wait(self,key,available,required,ratio=None,context='basket purchase deferred'):
+    def cash_wait(self,key,available,required,ratio=None,context='basket purchase deferred',*,row=None,is_add=None):
         from .i18n import localize,entry_wait_detail
         ratio_text='unknown' if ratio is None else f'{float(ratio):.8g}'
         detail=f'ratio={ratio_text} available=${available:.2f} required=${required:.2f}'
         pos=self.store.state.get('positions',{}).get(key) or {}
-        self.store.record_skipped_buy(pos.get('event_key') or key,dict(condition=key,
+        fallback_row=dict(condition=key,
             token=pos.get('token'),title=pos.get('title') or key,
             outcome=pos.get('outcome'),price=pos.get('avg_price'),
-            target_quantity=pos.get('quantity')),'insufficient_balance',
+            target_quantity=pos.get('quantity'))
+        self.store.record_skipped_buy(pos.get('event_key') or key,dict(fallback_row,**(row or {})),'insufficient_balance',
             entry_wait_detail('insufficient_balance',ratio=ratio_text,cash=f'{available:.2f}',required=f'{required:.2f}'),
-            available_cash=available,required_cash=required)
+            available_cash=available,required_cash=required,is_add=is_add)
         cash_details=self.cash_reservation_details()
         getattr(self,'error_logger',lambda _:None)(
             f'ENTRY WAIT | {key} | insufficient cash; ratio unchanged; {context} | {detail} | '+
@@ -2822,13 +2840,14 @@ class LiveCopier(Copier):
         row=dict(row,target_quantity=qty,source_target_quantity=source_target,
                  minimum_buy_excess=max(0.,expected+qty-source_target-prior_excess))
         if not buy_minimum_met(qty,book,price):
-            self.cash_wait(p['condition'],cash,required,row.get('copy_ratio'),'required order minimum is not executable')
+            self.cash_wait(p['condition'],cash,required,row.get('copy_ratio'),'required order minimum is not executable',
+                           row=row,is_add=bool(expected))
             return
         if cash+1e-8<required:
             if p.get('budget',0)+1e-8<required:
                 p=dict(p,budget=required,total_budget=max(required,p.get('total_budget',0)))
                 self.store.commit('PENDING',p)
-            self.cash_wait(p['condition'],cash,required,row.get('copy_ratio'))
+            self.cash_wait(p['condition'],cash,required,row.get('copy_ratio'),row=row,is_add=bool(expected))
             return
         if not maker:
             current=self.pending().get(p['condition'])
