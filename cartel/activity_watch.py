@@ -80,9 +80,8 @@ def tracked_source_rows(bot,source):
 
 
 def pending_sell_needs_reconciliation(bot, source, event, notice, rows):
-    """Keep a confirmed SELL pending until the managed lot reaches its target."""
-    from .copy import accepted_buy_excess
-    from .reconcile import managed_position_quantity, quantity_delta
+    """Keep a confirmed SELL pending until the whole lot reaches its exit target."""
+    from .reconcile import managed_position_quantity
     sells={str(token) for token,trade in (notice.get('tokens') or {}).items()
            if isinstance(trade,dict) and str(trade.get('side') or '').upper()=='SELL'}
     if not sells:return False
@@ -90,17 +89,17 @@ def pending_sell_needs_reconciliation(bot, source, event, notice, rows):
         owners=[pos['event_source']] if pos.get('event_source') else pos.get('sources',[])
         token=str(pos.get('token') or '')
         if pos.get('event_key')!=event or source not in owners or token not in sells:continue
-        scale=bot.store.state.get('event_scales',{}).get(event,{})
-        ratio=scale.get('factor') if scale.get('source')==source else pos.get('copy_ratio')
         try:
-            ratio=float(ratio)
-            if not math.isfinite(ratio) or ratio<=0:return True
-            remaining=sum(float(row.get('size') or 0) for row in rows
-                if str(row.get('asset') or '')==token and
-                str(row.get('conditionId') or '').split('|',1)[0]==str(pos['condition']).split('|',1)[0])
-            target=ratio*max(0.,remaining)
-            if quantity_delta(target,managed_position_quantity(pos),
-                              accepted_buy_excess(bot.store.state,pos)).sell>0:return True
+            trade_at=float((notice.get('tokens',{}).get(token) or {}).get('at') or 0)
+            seen_at=float(pos.get('source_exit_seen_at',{}).get(source) or 0)
+            if trade_at>seen_at:return True
+        except (TypeError,ValueError,OverflowError):return True
+        target=pos.get('source_exit_target')
+        if target is None:continue
+        try:
+            target=float(target)
+            if not math.isfinite(target) or target<0:return True
+            if managed_position_quantity(pos)>target+.010001:return True
         except (TypeError,ValueError,OverflowError):return True
     return False
 

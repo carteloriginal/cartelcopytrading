@@ -87,23 +87,33 @@ def sell_quantity(desired, held):
     return float(Decimal(str(min(desired,held))).quantize(Decimal('.01'),rounding=ROUND_DOWN))
 
 
-def manual_protected_quantity(pos):
-    """Inventory from manual buys that source-following must never sell."""
-    try:
-        held=max(0.0,float(pos.get('quantity',0) or 0))
-        protected=max(0.0,float(pos.get('manual_protected_quantity',0) or 0))
-    except (TypeError,ValueError):
-        return 0.0
-    if not math.isfinite(held) or not math.isfinite(protected):
-        return 0.0
-    return min(held,protected)
-
-
 def managed_position_quantity(pos):
-    """Tracked shares excluding the manual inventory protected from sells."""
+    """All tracked shares participate in source-proportional exits."""
     try:held=max(0.0,float(pos.get('quantity',0) or 0))
     except (TypeError,ValueError):return 0.0
-    return max(0.0,held-manual_protected_quantity(pos))
+    return held if math.isfinite(held) else 0.0
+
+
+def proportional_exit_plan(held, previous_sizes, current_sizes, pending_target=None):
+    """Apply a source reduction to the whole lot, preserving an unfinished exit.
+
+    The source baseline advances when the plan is journaled, not when an order
+    fills. Replaying the same observation therefore cannot sell twice.
+    """
+    held=float(held)
+    previous={str(k):float(v) for k,v in previous_sizes.items()}
+    current={str(k):float(v) for k,v in current_sizes.items()}
+    values=[held,*previous.values(),*current.values()]
+    if pending_target is not None:values.append(float(pending_target))
+    if any(not math.isfinite(v) or v<0 for v in values):
+        raise ValueError('Invalid proportional exit quantities')
+    target=min(held,float(pending_target)) if pending_target is not None else held
+    before=sum(previous.values());after=sum(current.values())
+    if before>0 and after<before-1e-8:
+        target*=after/before
+    elif after==0 and previous:
+        target=0.0
+    return max(0.0,target)
 
 
 def active_event_orders(state, key):

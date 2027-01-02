@@ -391,42 +391,6 @@ class Gateway:
 
 
 class LiveStore(Store):
-    def restore_manual_protection(self):
-        """Recover recent manually added shares for open legacy positions."""
-        for condition,pos in list(self.state.get('positions',{}).items()):
-            if pos.get('status')!='open' or 'manual_protected_quantity' in pos:continue
-            opened=number(pos.get('opened_at',0))
-            from_journal=0.
-            # Journal buy records are scoped to the currently open lot so a
-            # previous, already-closed position in the same market is ignored.
-            for path in (self.journal.with_name('trades.jsonl.1'),self.journal):
-                if not path.exists():continue
-                try:
-                    with path.open() as source:
-                        for line in source:
-                            try:event=json.loads(line)
-                            except (json.JSONDecodeError,TypeError):continue
-                            if not isinstance(event,dict):continue
-                            if event.get('type')!='LIVE_MANUAL_BUY' or number(event.get('at',0))<opened:continue
-                            data=event.get('data') or {}
-                            if str(data.get('condition') or '')!=str(condition):continue
-                            for fill in data.get('fills',[]):
-                                if not isinstance(fill,dict):continue
-                                from_journal+=max(0.,number(fill.get('quantity',0)))
-                except OSError:
-                    continue
-            from_recent_actions=sum(max(0.,number(action.get('quantity',0))-
-                number(action.get('previous_quantity',0)))
-                for action in self.state.get('recent_actions',[])
-                if action.get('kind')=='INVENTORY_SYNC' and action.get('condition')==condition
-                and number(action.get('at',0))>=opened)
-            manual_sales=sum(max(0.,number(sale.get('quantity',0)))
-                for sale in pos.get('partial_sales',[])
-                if sale.get('reason')=='manual sale' and number(sale.get('at',0))>=opened)
-            protected=min(number(pos.get('quantity',0)),
-                          max(0.,max(from_journal,from_recent_actions)-manual_sales))
-            self.commit('LIVE_MANUAL_PROTECTION',dict(condition=condition,quantity=protected))
-
     def queue_telemetry(self, event):
         events=self.state.setdefault('telemetry_events',[])
         if not any(item.get('eventId')==event.get('eventId') for item in events):
@@ -709,6 +673,14 @@ class LiveStore(Store):
             if old<=1e-12:
                 raise ValueError('Cannot scale inventory basis from zero quantity')
             ratio=actual/old
+            if actual>old and pos.get('source_exit_target') is not None and pos['source_exit_target']>0:
+                if p.get('proportional_exit'):
+                    # The balance read immediately before this exit discovered
+                    # inventory not yet recorded locally. Apply the same source
+                    # percentage to that inventory too.
+                    pos['source_exit_target']*=ratio
+                else:
+                    pos['source_exit_target']+=actual-old
             for key in ('quantity','cost','fees','debit','entry_fees_total','initial_quantity',
                         'minimum_buy_excess','manual_protected_quantity'):
                 if pos.get(key) is not None:pos[key]=number(pos[key])*ratio
@@ -743,7 +715,8 @@ class LiveStore(Store):
                 if quantity<=0 or not 0<price<1:raise ValueError('Invalid confirmed manual buy fill')
                 gross=quantity*price;debit=gross+fee
                 pos['quantity']=number(pos.get('quantity',0))+quantity
-                pos['manual_protected_quantity']=number(pos.get('manual_protected_quantity',0))+quantity
+                if pos.get('source_exit_target') is not None and pos['source_exit_target']>0:
+                    pos['source_exit_target']+=quantity
                 pos['cost']=number(pos.get('cost',0))+gross
                 pos['fees']=number(pos.get('fees',0))+fee
                 pos['debit']=number(pos.get('debit',0))+debit
@@ -805,9 +778,7 @@ class LiveStore(Store):
                 pos=s['positions'][p['condition']]
                 if pos['status']!='open' or p['quantity']>pos['quantity']+1e-6:
                     raise ValueError('Manual sale exceeds tracked inventory')
-                # Manual sells consume the protected manual lot first. A later
-                # source-driven sell may only reduce the remaining bot-managed
-                # quantity, never the still-held manual shares.
+                # Retain the legacy field for replay, but it no longer limits sales.
                 protected=max(0.,number(pos.get('manual_protected_quantity',0)))
                 pos['manual_protected_quantity']=max(0.,protected-number(p['quantity']))
                 cash=s['cash']
@@ -939,6 +910,8 @@ class LiveStore(Store):
                 if pos and pos['status']=='open':
                     if pos['token']!=order['token']: raise ValueError('Conflicting live fill')
                     for k,v in dict(quantity=net,cost=cost,fees=fee,debit=debit).items(): pos[k]+=v
+                    if pos.get('source_exit_target') is not None and pos['source_exit_target']>0:
+                        pos['source_exit_target']+=net
                     pos['initial_quantity']=pos.get('initial_quantity',pos['quantity']-net)+net
                     pos['avg_price']=pos['cost']/pos['quantity']
                     target=order['row'].get('source_target_quantity',order['quantity'])
@@ -1014,18 +987,18 @@ class LiveStore(Store):
                 if closing:pos['dust_quantity']=dust # unsellable rounding remainder, valued at zero
                 super().apply(dict(e,type=event,data=data))
                 sale=order.get('sale',{})
+                if sale.get('proportional_source_exit') and pos.get('source_exit_target') is not None:
+                    if pos.get('status')!='open' or pos['quantity']<=pos['source_exit_target']+.010001:
+                        pos['source_exit_target']=None
                 if (sale.get('direct_source_sell') and sale.get('source_name')
                         and sale.get('source_remaining') is not None):
                     source=str(sale['source_name'])
                     remaining=max(0.,number(sale['source_remaining']))
                     target=max(0.,number(sale.get('source_target')))
-                    allowance=accepted_buy_excess(s,pos)
+                    allowance=0. if sale.get('proportional_source_exit') else accepted_buy_excess(s,pos)
                     from .reconcile import managed_position_quantity
-                    # A partially filled FAK must remain eligible for another
-                    # reconciliation. Advance the source baseline only when
-                    # the bot-managed lot came to target. Manual shares are
-                    # intentionally retained and must not hold this baseline
-                    # back or trigger repeated sells.
+                    # Advance the source baseline only once the exit target
+                    # has been reached, including any manually added shares.
                     if pos.get('status')!='open' or managed_position_quantity(pos)<=target+allowance+.010001:
                         event_key=str(pos.get('event_key') or '')
                         scale=s.setdefault('event_scales',{}).get(event_key,{})
@@ -1149,8 +1122,6 @@ class LiveCopier(Copier):
                 raise ValueError('Refusing an existing non-live state; use an empty robot/logs directory')
             store.commit('LIVE_BIND',dict(wallet=gateway.wallet))
         super().__init__(c,api,store)
-        if hasattr(store,'restore_manual_protection'):
-            store.restore_manual_protection()
         if c.get('auto_merge'):
             from .merge import ChainMerger,MergeManager
             self.merger=MergeManager(self,ChainMerger(gateway.wallet,gateway.client.get_neg_risk,c))
@@ -1179,7 +1150,7 @@ class LiveCopier(Copier):
             self.gateway.refresh_token(token,condition)
         return self.gateway.balance(token,condition) if allowance else self.gateway.inventory(token,condition)
 
-    def sync_position_inventory(self,pos,actual,reason):
+    def sync_position_inventory(self,pos,actual,reason,*,proportional_exit=False):
         """Reconcile balances without treating one zero read as a confirmed exit."""
         cid=pos['condition'];token=str(pos['token'])
         if pos.get('status') in ('sold','settled','voided'):
@@ -1207,7 +1178,7 @@ class LiveCopier(Copier):
                     'kept open quantity %.6f pending confirmed exit',cid,expected)
             return False
         self.store.commit('LIVE_INVENTORY_SYNC',dict(condition=cid,token=token,
-            expected=expected,actual=actual,reason=reason))
+            expected=expected,actual=actual,reason=reason,proportional_exit=proportional_exit))
         clear_inventory_wait(self.store,cid)
         getattr(self,'error_logger',lambda _:None)(
             f'INVENTORY SYNC | {pos.get("event_key") or cid} | {expected:.6f} -> {actual:.6f} | {reason}')
@@ -2619,13 +2590,19 @@ class LiveCopier(Copier):
             if cid in self.pending():self.store.commit('CANCEL_PENDING',dict(condition=cid))
             pos=self.store.state['positions'][cid]
             actual=self.current_inventory(pos['token'],cid)
-            if not self.sync_position_inventory(pos,actual,'SELL'):return
+            old_quantity=number(pos.get('quantity',0))
+            proportional=bool(data.get('proportional_source_exit'))
+            if not self.sync_position_inventory(pos,actual,'SELL',proportional_exit=proportional):return
             pos=self.store.state['positions'][cid]
             if pos.get('status')!='open':return
-            from .reconcile import managed_position_quantity,manual_protected_quantity
+            from .reconcile import managed_position_quantity
             managed=managed_position_quantity(pos)
             if managed<=.01:return
             desired=data.get('quantity',pos['quantity'])
+            if proportional and actual>old_quantity>0:
+                desired*=actual/old_quantity
+                if data.get('source_target') is not None and pos.get('source_exit_target') is not None:
+                    data=dict(data,source_target=pos['source_exit_target'])
             from .reconcile import active_event_orders
             if (data.get('rebalance') and not data.get('direct_source_sell')
                     and active_event_orders(self.store.state,pos.get('event_key'))):return
@@ -2640,7 +2617,7 @@ class LiveCopier(Copier):
                     return
                 from .reconcile import quantity_delta
                 desired=min(desired,quantity_delta(max(0.,float(source_target)),managed,
-                    accepted_buy_excess(self.store.state,pos)).sell)
+                    0. if data.get('proportional_source_exit') else accepted_buy_excess(self.store.state,pos)).sell)
                 data=dict(data,source_target=max(0.,float(source_target)))
             else:
                 desired=min(desired,managed)
@@ -2687,8 +2664,8 @@ class LiveCopier(Copier):
             if qty>available:qty=down(available,.01)
             if qty<.01:return
             sale={k:data[k] for k in ('reason','rotation_token','rotation_sources','rebalance','source_target',
-                                      'source_name','source_remaining','direct_source_sell') if k in data}
-            sale['close_all']=kind=='SELL' and manual_protected_quantity(pos)<=1e-8
+                                      'source_name','source_remaining','direct_source_sell','proportional_source_exit') if k in data}
+            sale['close_all']=kind=='SELL'
             self.submit(cid,pos['token'],'SELL',floor,qty,False,pos,sale=sale)
         elif kind=='SETTLE':
             if not self.cancel(cid):return

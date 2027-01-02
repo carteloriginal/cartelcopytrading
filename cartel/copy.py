@@ -860,6 +860,11 @@ class Store:
         elif e['type'] == 'SOURCE_BASELINE':
             pos=s['positions'][p['condition']]
             pos['source_sizes']=p['sizes']
+        elif e['type'] == 'SOURCE_EXIT_PLAN':
+            pos=s['positions'][p['condition']]
+            pos['source_exit_baseline']=dict(p['sizes'])
+            pos['source_exit_target']=p['target']
+            if 'seen_at' in p:pos['source_exit_seen_at']=dict(p['seen_at'])
         elif e['type'] == 'SOURCE_SELL_ACTIVITY':
             seen=s.setdefault('source_sell_activity_ids',{})
             key=str(p.get('key') or '')
@@ -1136,7 +1141,8 @@ def rename_source_labels(value, renames, wallet_names):
                   for wallet,name in (wallet_names or {}).items() if wallet and name}
     scalar_fields={'event_source','source','source_name','copy_source','sourceName','leader'}
     list_fields={'sources','sourceNames','rotation_sources'}
-    mapping_fields={'source_sizes','source_avg','source_add_sizes','budget_source_sizes'}
+    mapping_fields={'source_sizes','source_avg','source_add_sizes','budget_source_sizes',
+                    'source_exit_baseline','source_exit_seen_at'}
 
     def visit(item,inherited):
         if isinstance(item,list):
@@ -1893,6 +1899,10 @@ class Copier:
         if not pos:return False
         if float(pos.get('opened_at') or 0)>float(trade.get('timestamp') or 0):
             return False # Do not apply source sales that predate our copied entry.
+        trade_at=number(trade.get('timestamp') or 0)
+        if trade_at>0 and trade_at<=number(pos.get('source_exit_seen_at',{}).get(source,0)):
+            if dedupe_key:self.store.commit('SOURCE_SELL_ACTIVITY',dict(key=dedupe_key))
+            return False # A newer source snapshot already includes this sale.
         condition=str(pos['condition']);event=str(pos.get('event_key') or event or '')
         scale=self.store.state.get('event_scales',{}).get(event,{})
         factor=scale.get('factor') if scale.get('source')==source else pos.get('copy_ratio')
@@ -1906,10 +1916,14 @@ class Copier:
         from .copy import logical_position_quantity
         source_sizes=scale.get('budget_source_sizes',{}) if scale.get('source')==source else {}
         source_key=next((key for key in (condition,condition.split('|',1)[0]) if key in source_sizes),condition)
-        before=source_sizes.get(source_key)
+        before=pos.get('source_exit_baseline',{}).get(source)
         position_sizes=pos.get('source_sizes',{})
         if before is None:before=position_sizes.get(source)
-        if before is None:before=logical_position_quantity(self.store.state,pos)/factor
+        if before is None:before=source_sizes.get(source_key)
+        if before is None:
+            source_target=pos.get('source_target_quantity')
+            before=(number(source_target)/factor if source_target is not None else
+                    logical_position_quantity(self.store.state,pos)/factor)
         try:before=max(0.,float(before))
         except (TypeError,ValueError):before=logical_position_quantity(self.store.state,pos)/factor
         remaining=max(0.,before-sold)
@@ -1927,7 +1941,8 @@ class Copier:
         try:
             self._follow_sources(holdings,{},counts,errors,only_conditions={condition},
                 snapshot_at=time.time(),event_keys={event} if event else None,
-                activity_targets={condition:dict(source=source,factor=factor,remaining=remaining)})
+                activity_targets={condition:dict(source=source,factor=factor,remaining=remaining,
+                                                 before=before,at=trade_at)})
         finally:self._confirmed_activity_tokens=set()
         for error in errors:getattr(self,'error_logger',lambda _:None)(error)
         runtime=getattr(self,'runtime',None)
@@ -1939,7 +1954,7 @@ class Copier:
 
     def _follow_sources(self, holdings, groups, counts, errors, *, only_conditions=None, snapshot_at=None,event_keys=None,activity_targets=None):
         """Follow source snapshots or a confirmed per-token SELL activity."""
-        from .reconcile import sell_quantity,managed_position_quantity,manual_protected_quantity
+        from .reconcile import sell_quantity,managed_position_quantity,proportional_exit_plan
         if not self.c.get('follow_source_changes'):
             return
         from .reconcile import InventoryWait,record_inventory_wait
@@ -1948,6 +1963,7 @@ class Copier:
             except InventoryWait as exc:
                 if exc.condition:record_inventory_wait(self.store,None,exc.condition,exc)
             except Exception as exc:errors.append('merge: '+str(exc)[:240])
+        previous_scales=dict(self.store.state.get('event_scales',{}))
         if activity_targets is None:
             from .budget import update_scales
             update_scales(self,holdings,time.time() if snapshot_at is None else snapshot_at,event_keys=event_keys)
@@ -1986,32 +2002,61 @@ class Copier:
                        if x.get('conditionId')==cid and str(x.get('asset'))==pos['token']
                        and number(x.get('size',0))>0.05) for name in sources}
             if direct:remaining[direct['source']]=direct['remaining']
+            from .reconcile import verified_snapshot
+            fresh_snapshot=(snapshot_at is not None and 0<=time.time()-snapshot_at<=30)
+            if not (direct or confirmed_sell or fresh_snapshot or verified_snapshot(
+                    self.store.state,pos.get('event_key'),snapshot_at,time.time(),
+                    max_age=180 if callable(getattr(self,'refresh_event_targets',None)) else 60)):
+                continue # Do not journal a target from an unverified snapshot.
+            if (scale and scale.get('budget_migration_baseline') and
+                    remaining[scale['source']]==scale.get('budget_source_sizes',{}).get(cid)):
+                observations.pop(cid,None)
+                continue # An unchanged legacy leg must not be sold by migration.
+            # The configured multiplier still governs purchases. Exits follow
+            # the source's percentage against the entire actual lot, including
+            # manual additions and exchange minimum-size excess.
+            previous=pos.get('source_exit_baseline')
+            if previous is None:
+                previous=pos.get('source_sizes') or {}
+                previous={name:number(previous[name]) for name in sources if name in previous}
+                if not previous:
+                    old_scale=previous_scales.get(pos.get('event_key'),{})
+                    old_sizes=old_scale.get('budget_source_sizes',{})
+                    old_key=next((k for k in (cid,cid.split('|',1)[0]) if k in old_sizes),None)
+                    if old_key is not None and scale:
+                        previous={scale['source']:number(old_sizes[old_key])}
+                if not previous and direct:
+                    previous={direct['source']:number(direct['before'])}
+                if not previous:
+                    # A first snapshot cannot establish a reduction. A complete
+                    # zero balance still confirms a full exit.
+                    previous=dict(remaining) if any(remaining.values()) else {'__previous__':1.}
+            seen_at=dict(pos.get('source_exit_seen_at',{}))
+            for name in sources:
+                if direct and name==direct['source']:
+                    seen_at[name]=max(number(seen_at.get(name,0)),number(direct.get('at',0)))
+                    continue
+                rows=[x for x in by_name[name] if x.get('conditionId')==cid
+                      and str(x.get('asset'))==pos['token']]
+                row_at=max((number(x.get('last_event_at',0)) for x in rows),default=0.)
+                watermark=number(seen_at.get(name,0))
+                if watermark and ((rows and row_at<watermark) or
+                        (not rows and snapshot_at is not None and snapshot_at<watermark+30)):
+                    # The positions endpoint may lag a confirmed trade. Do not
+                    # roll the source baseline back and sell the same shares twice.
+                    remaining[name]=number(previous.get(name,0))
+                elif row_at>watermark:
+                    seen_at[name]=row_at
+            target=proportional_exit_plan(pos['quantity'],previous,remaining,pos.get('source_exit_target'))
+            pending_target=target if target<pos['quantity']-1e-8 else None
+            if (previous!=remaining or pos.get('source_exit_target')!=pending_target or
+                    'source_exit_baseline' not in pos or seen_at!=pos.get('source_exit_seen_at',{})):
+                self.store.commit('SOURCE_EXIT_PLAN',dict(condition=cid,sizes=remaining,
+                                                         target=pending_target,seen_at=seen_at))
             if any(remaining.values()):
-                if (scale and scale.get('budget_migration_baseline') and
-                        remaining[scale['source']]==scale['budget_source_sizes'].get(cid)):
-                    observations.pop(cid,None)
-                    continue # An unchanged legacy leg must not be sold by migration.
                 baseline=(scale.get('budget_source_sizes') if scale else None) or pos.get('source_sizes',{})
-                if direct:
-                    qty=0.
-                if scale:
-                    from .reconcile import quantity_delta
-                    managed=managed_position_quantity(pos)
-                    target=scale['factor']*remaining[scale['source']]
-                    qty=quantity_delta(target,managed,accepted_buy_excess(self.store.state,pos)).sell
-                else:
-                    ratio=pos.get('copy_ratio')
-                    if ratio is None and sources:
-                        from .trader_scale import configured_multiplier
-                        ratio=configured_multiplier(self,sources[0])
-                    if ratio is None or number(ratio)<=0:
-                        counts['trader_scale_waiting']+=1
-                        observations.pop(cid,None);continue
-                    # Keep the bot-managed inventory at its configured fraction
-                    # of the source's current total, not in coarse sale steps.
-                    managed=managed_position_quantity(pos)
-                    target=number(ratio)*sum(remaining.values())
-                    qty=quantity_delta(target,managed,accepted_buy_excess(self.store.state,pos)).sell
+                managed=managed_position_quantity(pos)
+                qty=max(0.,managed-target)
                 if qty<.01-1e-8:
                     observations.pop(cid,None);continue
                 signature='source-target-reduction'
@@ -2049,10 +2094,7 @@ class Copier:
                         floor=max(tick,math.ceil((best-slippage)/tick-1e-9)*tick)
                     else:floor=max(tick,best-slippage)
                     executable=sellable_bid_quantity(book,qty,floor)
-                    if scale:
-                        qty=sell_quantity(min(qty,executable),managed)
-                    else:qty=minimum_sale_quantity(qty,managed,book)
-                    if not scale:qty=sell_quantity(min(qty,executable),managed)
+                    qty=sell_quantity(min(qty,executable),managed)
                     minimum=.01 if scale else min(managed,max(5.,number(book.get('min_order_size',5))))
                     if qty<minimum-1e-8:
                         counts['source_exit_waiting']+=1
@@ -2062,17 +2104,10 @@ class Copier:
                         continue
                     gross=liquidation(book,qty,0,pos['exponent'])
                     proceeds=liquidation(book,qty,pos['rate'],pos['exponent'])
-                    # Fixed-scale reconciliation preserves the source target even
-                    # when the sale or the remaining position is worth under $1.
-                    rest=pos['quantity']-qty
-                    protected=manual_protected_quantity(pos)
-                    blocked=(gross is None or proceeds is None or qty<minimum or rest<protected-1e-8)
-                    if not scale and protected<=1e-8:
-                        blocked=blocked or rest<5-1e-8
+                    blocked=(gross is None or proceeds is None or qty<minimum)
                     if blocked:
                         counts['source_exit_waiting']+=1
-                        exit_wait(pos,'sale would leave an untradeable remainder',
-                            requested=f'{qty:.2f}',remaining=f'{rest:.2f}')
+                        exit_wait(pos,'insufficient sell volume',requested=f'{qty:.2f}')
                         continue
                     prior_orders=set(self.store.state.get('live_orders',{}))
                     if scale:
@@ -2087,7 +2122,7 @@ class Copier:
                         proceeds=proceeds,sale_fees=max(0.,gross-proceeds),
                         reason=('event budget rebalance' if scale and scale.get('budget_policy')
                                 and increased else 'source partial exit'),
-                        rebalance=True,source_target=wanted,
+                        rebalance=True,source_target=wanted,proportional_source_exit=True,
                         source_name=direct.get('source') if direct else None,
                         source_remaining=direct.get('remaining') if direct else None,
                         direct_source_sell=bool(direct)))
@@ -2166,7 +2201,7 @@ class Copier:
                 self.execute('SELL',dict(condition=cid,quantity=qty,proceeds=proceeds,
                     sale_fees=max(0.,liquidation(book,qty,0,pos['exponent'])-proceeds),reason='source exit',
                     rotation_token=target,rotation_sources=sources,
-                    direct_source_sell=bool(direct)))
+                    direct_source_sell=bool(direct),proportional_source_exit=True))
                 submitted=any(oid not in prior_orders and order.get('condition')==cid
                     and order.get('side')=='SELL' for oid,order in self.store.state.get('live_orders',{}).items())
                 if not submitted:
@@ -3025,7 +3060,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.80',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.81',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''
